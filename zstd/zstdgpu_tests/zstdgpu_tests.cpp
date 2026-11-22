@@ -1105,8 +1105,15 @@ public:
         OffsetsAndSizes refs;
     };
 
+    /*
+     *  Certain GPUs hang a compute command list that holds many transitions into and out of
+     *  D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, and every session dispatch makes several. The tests keep each command
+     *  list to a few dispatches until a driver fix allows more.
+     */
+    static constexpr uint32_t kMaxDispatchesPerCommandList = 4;
+
     SessionTest(const wchar_t* name, uint32_t budget, uint32_t maxFrames, uint32_t maxBatchesInFlight, uint32_t slotsPerMiB = 0)
-        : work(FindDefaultAdapter().Device.get(), name)
+        : work(FindDefaultAdapter().Device.get(), name), budget(budget)
     {
         persistentMemory.resize(zstdgpu_GetPersistentContextRequiredMemorySizeInBytes());
         EXPECT_EQ(kzstdgpu_StatusSuccess, zstdgpu_CreatePersistentContext(&persistent, work.GetDevice(), persistentMemory.data(), static_cast<uint32_t>(persistentMemory.size())));
@@ -1150,12 +1157,48 @@ public:
         return batch;
     }
 
+    void OpenCommandList()
+    {
+        work.OpenCommandList();
+        dispatchesInCommandList = 0;
+    }
+
+    // The number of dispatches the session splits a batch into: requests of at most `budget` output bytes, each
+    // taking at least one byte or one (empty) frame.
+    uint32_t DispatchCount(const OffsetsAndSizes& refs) const
+    {
+        uint32_t count = 0;
+        uint32_t budgetLeft = 0;
+        for (const zstdgpu_OffsetAndSize& frame : refs.OutputOffsets)
+        {
+            uint32_t remaining = frame.size;
+            do
+            {
+                if (0 == budgetLeft)
+                {
+                    budgetLeft = budget;
+                    ++count;
+                }
+                const uint32_t taken = (std::min)(remaining, budgetLeft);
+                remaining -= taken;
+                budgetLeft -= taken;
+            } while (0 != remaining);
+        }
+        return count;
+    }
+
     zstdgpu_Status Submit(Batch& batch, uint64_t& outBatchId)
     {
-        return zstdgpu_SubmitAllStagesWithExternalMemory(&outBatchId, session,
+        const zstdgpu_Status status = zstdgpu_SubmitAllStagesWithExternalMemory(&outBatchId, session,
             batch.input.get(), static_cast<uint32_t>(batch.data.size()), batch.inputRefs.get(), static_cast<uint32_t>(batch.refs.InputOffsets.size()),
             batch.output.get(), batch.refs.UnCompressedFramesMemorySizeInBytes, batch.outputRefs.get(), batch.refs.OutputOffsets.data(),
             batch.status.get());
+        if (kzstdgpu_StatusSuccess == status)
+        {
+            dispatchesInCommandList += DispatchCount(batch.refs);
+            EXPECT_LE(dispatchesInCommandList, kMaxDispatchesPerCommandList);
+        }
+        return status;
     }
 
     Frames ReadFrames(Batch& batch)
@@ -1177,6 +1220,8 @@ public:
     }
 
     ReusedContextWork work;
+    uint32_t budget;
+    uint32_t dispatchesInCommandList = 0;
     std::vector<uint8_t> persistentMemory;
     std::vector<uint8_t> sessionMemory;
     zstdgpu_PersistentContext persistent = nullptr;
@@ -1196,22 +1241,32 @@ static void BuildMixedFrames(std::vector<uint8_t>& data, OffsetsAndSizes& refs, 
 }
 
 // One call decodes a whole batch, split by the library into dispatches of at most the session's output budget --
-// ending mid-block, on block and frame boundaries, and in one dispatch -- and must reproduce every frame.
+// ending mid-block, on block and frame boundaries, across several dispatches of one frame, and in one dispatch -- and
+// must reproduce every frame.
 TEST_F(ZstdDecompressionTests, SessionDecodeMatchesWholeDecode)
 {
-    std::vector<uint8_t> data;
-    OffsetsAndSizes refs{};
-    Frames expected;
-    BuildMixedFrames(data, refs, expected, 0x10);
-    const uint32_t frameCount = static_cast<uint32_t>(refs.InputOffsets.size());
+    std::vector<uint8_t> mixedData, oneFrameData;
+    OffsetsAndSizes mixedRefs{}, oneFrameRefs{};
+    Frames mixedExpected, oneFrameExpected;
+    BuildMixedFrames(mixedData, mixedRefs, mixedExpected, 0x10);
+    AppendRawRleFrame(oneFrameData, oneFrameRefs, oneFrameExpected, {4000, 17, 2500}, {false, true, false}, 0x50);
 
-    for (uint32_t budget : {600u, 1000u, 1500u, 2500u, 5000u, 5300u, 100000u})
+    struct Case { uint32_t budget; const std::vector<uint8_t>* data; const OffsetsAndSizes* refs; const Frames* expected; };
+    const Case cases[] = {
+        {4200u, &mixedData, &mixedRefs, &mixedExpected},              // dispatches end mid-block
+        {5000u, &mixedData, &mixedRefs, &mixedExpected},              // ... on a frame boundary
+        {5300u, &mixedData, &mixedRefs, &mixedExpected},              // ... on a frame boundary before a one-block frame
+        {100000u, &mixedData, &mixedRefs, &mixedExpected},            // one dispatch
+        {1700u, &oneFrameData, &oneFrameRefs, &oneFrameExpected},     // one frame resumed by three dispatches
+    };
+    for (const Case& c : cases)
     {
-        SCOPED_TRACE(testing::Message() << "budget " << budget);
-        SessionTest test(L"ZstdDecompressionSessionTest", budget, frameCount, 1);
-        SessionTest::Batch batch = test.Prepare(data, refs);
+        SCOPED_TRACE(testing::Message() << "budget " << c.budget);
+        const uint32_t frameCount = static_cast<uint32_t>(c.refs->InputOffsets.size());
+        SessionTest test(L"ZstdDecompressionSessionTest", c.budget, frameCount, 1);
+        SessionTest::Batch batch = test.Prepare(*c.data, *c.refs);
 
-        test.work.OpenCommandList();
+        test.OpenCommandList();
         uint64_t batchId = 0;
         ASSERT_EQ(kzstdgpu_StatusSuccess, test.Submit(batch, batchId));
         EXPECT_EQ(batchId, 1u);
@@ -1219,10 +1274,10 @@ TEST_F(ZstdDecompressionTests, SessionDecodeMatchesWholeDecode)
 
         EXPECT_EQ(test.ReadStatus(batch), std::vector<uint32_t>(frameCount, kzstdgpu_FrameStatus_Success));
         const Frames frames = test.ReadFrames(batch);
-        ASSERT_EQ(frames.size(), expected.size());
+        ASSERT_EQ(frames.size(), c.expected->size());
         for (size_t i = 0; i < frames.size(); ++i)
         {
-            EXPECT_EQ(frames[i], expected[i]) << "frame " << i;
+            EXPECT_EQ(frames[i], (*c.expected)[i]) << "frame " << i;
         }
     }
 }
@@ -1239,19 +1294,19 @@ TEST_F(ZstdDecompressionTests, SessionRecordsBatchesBackToBack)
     AppendRawRleFrame(dataB, refsB, expectedB, {2000, 2000}, {true, false}, 0xC0);
     const uint32_t maxFrames = static_cast<uint32_t>(refsB.InputOffsets.size());
 
-    SessionTest test(L"ZstdDecompressionSessionBackToBackTest", 1500u, maxFrames, 3);
+    SessionTest test(L"ZstdDecompressionSessionBackToBackTest", 12000u, maxFrames, 3);
     SessionTest::Batch a = test.Prepare(dataA, refsA);
     SessionTest::Batch b = test.Prepare(dataB, refsB);
     SessionTest::Batch c = test.Prepare(dataA, refsA);
 
-    test.work.OpenCommandList();
+    test.OpenCommandList();
     uint64_t idA = 0, idB = 0, idC = 0;
     ASSERT_EQ(kzstdgpu_StatusSuccess, test.Submit(a, idA));
     ASSERT_EQ(kzstdgpu_StatusSuccess, test.Submit(b, idB));
     test.work.ExecuteAndWait();
     ASSERT_EQ(kzstdgpu_StatusSuccess, zstdgpu_RetireSessionBatches(test.session, idB));
 
-    test.work.OpenCommandList();
+    test.OpenCommandList();
     ASSERT_EQ(kzstdgpu_StatusSuccess, test.Submit(c, idC));
     test.work.ExecuteAndWait();
     EXPECT_EQ(idA, 1u);
@@ -1280,18 +1335,18 @@ TEST_F(ZstdDecompressionTests, SessionBusyUntilRetired)
     BuildMixedFrames(data, refs, expected, 0x10);
     const uint32_t frameCount = static_cast<uint32_t>(refs.InputOffsets.size());
 
-    SessionTest test(L"ZstdDecompressionSessionBusyTest", 2500u, frameCount, 1);
+    SessionTest test(L"ZstdDecompressionSessionBusyTest", 5000u, frameCount, 1);
     SessionTest::Batch first = test.Prepare(data, refs);
     SessionTest::Batch second = test.Prepare(data, refs);
 
-    test.work.OpenCommandList();
+    test.OpenCommandList();
     uint64_t id = 0;
     ASSERT_EQ(kzstdgpu_StatusSuccess, test.Submit(first, id));
     EXPECT_EQ(kzstdgpu_StatusBusy, test.Submit(second, id));
     test.work.ExecuteAndWait();
 
     ASSERT_EQ(kzstdgpu_StatusSuccess, zstdgpu_RetireSessionBatches(test.session, 1u));
-    test.work.OpenCommandList();
+    test.OpenCommandList();
     ASSERT_EQ(kzstdgpu_StatusSuccess, test.Submit(second, id));
     EXPECT_EQ(id, 2u);
     test.work.ExecuteAndWait();
@@ -1325,7 +1380,7 @@ TEST_F(ZstdDecompressionTests, SessionFailedDispatchKeepsResumedFrameFailed)
     // 64-byte dispatches: [f0 0..64) | f0 64..100, f1, f2 0..12 (f1's 16 blocks exceed the slots) | f2 12..76 | f2 76..100, f3
     SessionTest test(L"ZstdDecompressionSessionFailedDispatchTest", 64u, frameCount, 1);
     SessionTest::Batch batch = test.Prepare(data, refs);
-    test.work.OpenCommandList();
+    test.OpenCommandList();
     uint64_t id = 0;
     ASSERT_EQ(kzstdgpu_StatusSuccess, test.Submit(batch, id));
     test.work.ExecuteAndWait();
