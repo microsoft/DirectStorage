@@ -1,0 +1,16 @@
+{
+  "name": "directstorage-gpu-decompression-benchmark",
+  "version-string": "1.0.0",
+  "builtin-baseline": "da362486ed98c98bea47eb57cffe872111271a70",
+  "supports": "windows & (x64 | arm64)",
+  "dependencies": [
+    {
+      "name": "directxtex",
+      "default-features": false
+    },
+    {
+      "name": "microsoft-gacl",
+      "platform": "windows & x64"
+    }
+  ]
+}

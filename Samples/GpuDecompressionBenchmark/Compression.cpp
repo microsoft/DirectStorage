@@ -13,18 +13,58 @@
 #include "UncompressedCodec.h"
 #include "ZlibCodec.h"
 
+#include <DirectXTex.h>
+
+#if USE_GACL
+#include <gacl/gacl.h>
+#endif
+
 #include <dstorage.h>
 #include <winrt/base.h>
 
 #include <algorithm>
 #include <atomic>
+#include <exception>
 #include <filesystem>
 #include <iostream>
-#include <limits>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 using winrt::check_hresult;
 using winrt::com_ptr;
+
+// Serializes console logging from the per-file worker threads so that the
+// progress messages from concurrently compressed files do not interleave.
+static std::mutex g_compressLogMutex;
+
+static size_t GetGaclBlockSize(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+        return 8;
+
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        return 16;
+
+    default:
+        return 0;
+    }
+}
 
 com_ptr<IDStorageCompressionCodec> GetCodec(DSTORAGE_COMPRESSION_FORMAT format)
 {
@@ -55,156 +95,203 @@ com_ptr<IDStorageCompressionCodec> GetCodec(DSTORAGE_COMPRESSION_FORMAT format)
     return codec;
 }
 
+#if USE_GACL
+static bool TryGaclShuffleCompress(
+    const uint8_t* srcData,
+    size_t srcSize,
+    DXGI_FORMAT gaclFormat,
+    std::vector<uint8_t>& chunkBuffer,
+    size_t& compressedSize,
+    uint32_t& transformType)
+{
+    if (gaclFormat == DXGI_FORMAT_UNKNOWN)
+    {
+        return false;
+    }
+
+    chunkBuffer.resize(srcSize);
+
+    SHUFFLE_COMPRESS_PARAMETERS parameters{};
+    parameters.SizeInBytes = srcSize;
+    parameters.Format = gaclFormat;
+    parameters.TextureData = srcData;
+    parameters.CompressSettings.Default.ZstdCompressionLevel = 19;
+    parameters.CompressSettings.Default.TargetBlockSize = 0;
+
+    GACL_SHUFFLE_TRANSFORM transform = GACL_SHUFFLE_TRANSFORM_GROUP_DS_1_4_GA;
+    HRESULT hr = GACL_ShuffleCompress_BCn(
+        chunkBuffer.data(),
+        &transform,
+        &compressedSize,
+        parameters);
+
+    if (hr == S_FALSE)
+    {
+        return false;
+    }
+
+    check_hresult(hr);
+    transformType = transform == GACL_SHUFFLE_TRANSFORM_ZSTD_ONLY
+        ? DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE
+        : static_cast<uint32_t>(transform);
+    return true;
+}
+#endif
+
 Metadata Compress(
     DSTORAGE_COMPRESSION_FORMAT format,
     const wchar_t* originalFilename,
     std::vector<uint8_t>& compressedData,
-    uint32_t chunkSizeBytes)
+    uint32_t chunkSizeBytes,
+    bool useGaclShuffle)
 {
-    ScopedHandle inHandle(CreateFile(
+    HANDLE inputFile = CreateFile(
         originalFilename,
         GENERIC_READ,
         FILE_SHARE_READ,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
-        nullptr));
-    winrt::check_bool(inHandle.get());
+        nullptr);
+    winrt::check_bool(inputFile != INVALID_HANDLE_VALUE);
+    ScopedHandle inHandle(inputFile);
 
-    DWORD size = GetFileSize(inHandle.get(), nullptr);
+    DWORD fileSize = GetFileSize(inHandle.get(), nullptr);
 
     ScopedHandle inMapping(CreateFileMapping(inHandle.get(), nullptr, PAGE_READONLY, 0, 0, nullptr));
     winrt::check_bool(inMapping.get());
 
-    uint8_t* srcData = reinterpret_cast<uint8_t*>(MapViewOfFile(inMapping.get(), FILE_MAP_READ, 0, 0, size));
-    winrt::check_bool(srcData);
+    std::unique_ptr<void, decltype(&UnmapViewOfFile)> mappedView(
+        MapViewOfFile(inMapping.get(), FILE_MAP_READ, 0, 0, fileSize),
+        &UnmapViewOfFile);
+    winrt::check_bool(mappedView.get());
 
-    struct Chunk
+    auto srcData = static_cast<uint8_t*>(mappedView.get());
+    size_t size = fileSize;
+    DXGI_FORMAT gaclFormat = DXGI_FORMAT_UNKNOWN;
+    DirectX::ScratchImage texture;
+
+    if (size >= 4 &&
+        srcData[0] == 'D' &&
+        srcData[1] == 'D' &&
+        srcData[2] == 'S' &&
+        srcData[3] == ' ')
     {
-        Chunk() {};
-        Chunk(size_t size)
+        DirectX::TexMetadata textureMetadata{};
+        HRESULT hr = DirectX::LoadFromDDSFile(
+            originalFilename,
+            DirectX::DDS_FLAGS_NONE,
+            &textureMetadata,
+            texture);
+
+        if (FAILED(hr))
         {
-            Data.resize(size);
+            std::wcerr << L"Failed to parse DDS file '" << originalFilename << L"'. HRESULT=0x" << std::hex << hr
+                       << std::dec << std::endl;
+            check_hresult(hr);
         }
-        std::vector<uint8_t> Data;
-        size_t UncompressedSize = 0;
-        uint32_t TransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
-    };
 
-    uint32_t numChunks = (size + chunkSizeBytes - 1) / chunkSizeBytes;
+        size_t blockSize = GetGaclBlockSize(textureMetadata.format);
+        if (blockSize != 0)
+        {
+            srcData = texture.GetPixels();
+            size = texture.GetPixelsSize();
+            gaclFormat = textureMetadata.format;
 
-    std::wcout << "Compressing " << originalFilename << " to data buffers in " << numChunks << "x"
-               << chunkSizeBytes / 1024 << " KiB chunks" << std::endl;
-
-    std::vector<Chunk> chunks;
-    chunks.resize(numChunks);
-
-    std::atomic<size_t> nextChunk = 0;
-
-    std::vector<std::thread> threads;
-    threads.reserve(std::thread::hardware_concurrency());
-
-    for (unsigned int i = 0; i < std::thread::hardware_concurrency(); ++i)
-    {
-        threads.emplace_back(
-            [&]()
-            {
-                // Each thread needs its own instance of the codec
-                com_ptr<IDStorageCompressionCodec> codec = GetCodec(format);
-
-                while (true)
-                {
-                    size_t chunkIndex = nextChunk.fetch_add(1);
-                    if (chunkIndex >= numChunks)
-                        return;
-
-                    size_t thisChunkOffset = chunkIndex * chunkSizeBytes;
-                    size_t thisChunkSize = std::min<size_t>(size - thisChunkOffset, chunkSizeBytes);
-
-                    Chunk chunk(codec->CompressBufferBound(thisChunkSize));
-
-                    uint8_t* uncompressedStart = srcData + thisChunkOffset;
-
-                    size_t compressedSize = 0;
-                    check_hresult(codec->CompressBuffer(
-                        uncompressedStart,
-                        thisChunkSize,
-                        DSTORAGE_COMPRESSION_BEST_RATIO,
-                        chunk.Data.data(),
-                        chunk.Data.size(),
-                        &compressedSize));
-                    chunk.Data.resize(compressedSize);
-                    chunk.UncompressedSize = thisChunkSize;
-                    chunk.TransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
-
-                    chunks[chunkIndex] = std::move(chunk);
-                }
-            });
+            winrt::check_bool(srcData != nullptr);
+            winrt::check_bool(size != 0);
+            winrt::check_bool(size % blockSize == 0);
+            winrt::check_bool(chunkSizeBytes % blockSize == 0);
+        }
     }
 
-    size_t lastNextChunk = std::numeric_limits<size_t>::max();
+    size_t numChunks = (size + chunkSizeBytes - 1) / chunkSizeBytes;
 
-    do
+    if (useGaclShuffle)
     {
-        Sleep(250);
-        if (nextChunk != lastNextChunk)
-        {
-            lastNextChunk = nextChunk;
-            std::cout << "   " << std::min<size_t>(numChunks, lastNextChunk + 1) << " / " << numChunks << "   \r";
-            std::cout.flush();
-        }
-    } while (lastNextChunk < numChunks);
-
-    for (auto& thread : threads)
-    {
-        thread.join();
+#if USE_GACL
+        winrt::check_bool(format == DSTORAGE_COMPRESSION_FORMAT_ZSTD);
+#else
+        winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
+#endif
     }
 
-    uint32_t totalCompressedSize = 0;
-    uint32_t offset = 0;
+    com_ptr<IDStorageCompressionCodec> codec = GetCodec(format);
 
     Metadata metadata;
     metadata.CompressedSize = 0;
     metadata.UncompressedSize = 0;
     metadata.LargestCompressedChunkSize = 0;
 
-    for (uint32_t i = 0; i < numChunks; ++i)
+    uint32_t offset = 0;
+    std::vector<uint8_t> chunkBuffer;
+
+    for (size_t i = 0; i < numChunks; ++i)
     {
-        metadata.CompressedSize += static_cast<uint32_t>(chunks[i].Data.size());
-        metadata.UncompressedSize += static_cast<uint32_t>(chunks[i].UncompressedSize);
+        size_t thisChunkOffset = i * chunkSizeBytes;
+        size_t thisChunkSize = std::min<size_t>(size - thisChunkOffset, chunkSizeBytes);
+        size_t compressedSize = 0;
+        uint32_t transformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
 
-        // Copy data to buffer in memory
-        compressedData.reserve(compressedData.size() + chunks[i].Data.size());
-        compressedData.insert(compressedData.end(), chunks[i].Data.begin(), chunks[i].Data.end());
+        bool compressedWithGacl = false;
+#if USE_GACL
+        if (useGaclShuffle)
+        {
+            compressedWithGacl = TryGaclShuffleCompress(
+                srcData + thisChunkOffset,
+                thisChunkSize,
+                gaclFormat,
+                chunkBuffer,
+                compressedSize,
+                transformType);
+        }
+#endif
 
-        uint32_t thisChunkSize = static_cast<uint32_t>(chunks[i].UncompressedSize);
+        if (!compressedWithGacl)
+        {
+            chunkBuffer.resize(codec->CompressBufferBound(thisChunkSize));
+
+            check_hresult(codec->CompressBuffer(
+                srcData + thisChunkOffset,
+                thisChunkSize,
+                DSTORAGE_COMPRESSION_BEST_RATIO,
+                chunkBuffer.data(),
+                chunkBuffer.size(),
+                &compressedSize));
+        }
+
+        // Append this chunk's compressed bytes directly to the file's buffer.
+        compressedData.insert(compressedData.end(), chunkBuffer.data(), chunkBuffer.data() + compressedSize);
 
         ChunkMetadata chunkMetadata{};
         chunkMetadata.Offset = offset;
-        chunkMetadata.CompressedSize = static_cast<uint32_t>(chunks[i].Data.size());
-        chunkMetadata.UncompressedSize = thisChunkSize;
-        chunkMetadata.TransformType = static_cast<uint32_t>(chunks[i].TransformType);
+        chunkMetadata.CompressedSize = static_cast<uint32_t>(compressedSize);
+        chunkMetadata.UncompressedSize = static_cast<uint32_t>(thisChunkSize);
+        chunkMetadata.TransformType = transformType;
         metadata.Chunks.push_back(chunkMetadata);
 
-        totalCompressedSize += chunkMetadata.CompressedSize;
-        offset += chunkMetadata.CompressedSize;
-
+        metadata.CompressedSize += chunkMetadata.CompressedSize;
+        metadata.UncompressedSize += chunkMetadata.UncompressedSize;
         metadata.LargestCompressedChunkSize =
             std::max(metadata.LargestCompressedChunkSize, chunkMetadata.CompressedSize);
 
-        // Free already copied chunk memory
-        chunks[i].Data.clear();
+        offset += chunkMetadata.CompressedSize;
     }
 
-    std::cout << "Total: " << size << " --> " << totalCompressedSize << " bytes (" << totalCompressedSize * 100.0 / size
-              << "%)     " << std::endl;
+    // This function is called from multiple threads, so we need to protect the log output.
+    {
+        std::lock_guard<std::mutex> lock(g_compressLogMutex);
+        std::wcout << L"Compressed " << originalFilename << L": " << numChunks << L" x " << chunkSizeBytes / 1024
+                   << L" KiB chunks, " << size << L" --> " << metadata.CompressedSize << L" bytes ("
+                   << (size ? metadata.CompressedSize * 100.0 / size : 0.0) << L"%)" << std::endl;
+    }
 
     return metadata;
 }
 
 // Archive Format
 // ==============
-// Archive file (.gdeflate / .zstd / .uncompressed / .zlib / etc.):
+// Archive file (.gdeflate / .zstd / .uncompressed / .zlib / .gacl / etc.):
 //
 //   +------------------------+-----------+-------+-------------+
 //   |  Chunk 0 (compressed)  |  Chunk 1  |  ...  |  Chunk N-1  |
@@ -223,7 +310,8 @@ Metadata CompressToArchive(
     std::vector<std::filesystem::path>& files,
     const wchar_t* archiveFilename,
     uint32_t chunkSizeBytes,
-    bool bValidate)
+    bool bValidate,
+    bool useGaclShuffle)
 {
     Metadata archiveMetadata = {};
 
@@ -237,21 +325,107 @@ Metadata CompressToArchive(
         std::wcout << L"No valid cached metadata found for " << archiveFilename << L", generating archive..." << std::endl;
     }
 
-    ScopedHandle outHandle(CreateFile(
+    HANDLE outputFile = CreateFile(
         archiveFilename,
         GENERIC_WRITE,
         FILE_SHARE_WRITE,
         nullptr,
         CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
-        nullptr));
-    winrt::check_bool(outHandle.get());
+        nullptr);
+    winrt::check_bool(outputFile != INVALID_HANDLE_VALUE);
+    ScopedHandle outHandle(outputFile);
 
-    std::vector<Metadata> archiveFileMetadata;
-    std::vector<uint8_t> archiveData;
-    for (auto& file : files)
+    std::vector<Metadata> archiveFileMetadata(files.size());
+    std::vector<std::vector<uint8_t>> perFileData(files.size());
+
+    // Parallelize the fanout across CPU cores to process all the files
+    // Each worker thread compresses a whole file. After all files are compressed,
+    // the results are written in order.
     {
-        archiveFileMetadata.push_back(Compress(format, file.c_str(), archiveData, chunkSizeBytes));
+        std::atomic<size_t> nextFile = 0;
+        std::atomic<bool> stop = false;
+
+        unsigned int numThreads = std::thread::hardware_concurrency();
+        if (numThreads == 0) numThreads = 1;
+
+        numThreads = std::min<unsigned int>(numThreads, static_cast<unsigned int>(files.size()));
+
+        std::vector<std::thread> threads;
+        threads.reserve(numThreads);
+        std::vector<std::exception_ptr> workerExceptions(numThreads);
+
+        try
+        {
+            for (unsigned int t = 0; t < numThreads; ++t)
+            {
+                threads.emplace_back(
+                    [&, t]()
+                    {
+                        try
+                        {
+                            while (!stop)
+                            {
+                                size_t fileIndex = nextFile.fetch_add(1);
+                                if (fileIndex >= files.size())
+                                    return;
+
+                                archiveFileMetadata[fileIndex] = Compress(
+                                    format,
+                                    files[fileIndex].c_str(),
+                                    perFileData[fileIndex],
+                                    chunkSizeBytes,
+                                    useGaclShuffle);
+                            }
+                        }
+                        catch (...)
+                        {
+                            workerExceptions[t] = std::current_exception();
+                            stop = true;
+                        }
+                    });
+            }
+        }
+        catch (...)
+        {
+            stop = true;
+            for (auto& thread : threads)
+            {
+                thread.join();
+            }
+            throw;
+        }
+
+        for (auto& thread : threads)
+        {
+            thread.join();
+        }
+
+        for (auto& exception : workerExceptions)
+        {
+            if (exception)
+            {
+                std::rethrow_exception(exception);
+            }
+        }
+    }
+
+    // Write in file order without allocating a second archive-sized buffer.
+    for (auto& data : perFileData)
+    {
+        size_t written = 0;
+        while (written < data.size())
+        {
+            DWORD toWrite = static_cast<DWORD>(std::min<size_t>(data.size() - written, MAXDWORD));
+            DWORD bytesWritten = 0;
+            winrt::check_bool(WriteFile(outHandle.get(), data.data() + written, toWrite, &bytesWritten, nullptr));
+            if (bytesWritten == 0)
+            {
+                winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_WRITE_FAULT));
+            }
+            written += bytesWritten;
+        }
+        std::vector<uint8_t>().swap(data);
     }
 
     // Construct archive metadata and adjust chunk offsets
@@ -280,9 +454,6 @@ Metadata CompressToArchive(
 
         adjustOffsets = true;
     }
-
-    winrt::check_bool(
-        WriteFile(outHandle.get(), archiveData.data(), static_cast<DWORD>(archiveData.size()), nullptr, nullptr));
 
     outHandle.reset();
 

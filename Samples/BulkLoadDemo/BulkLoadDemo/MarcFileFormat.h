@@ -28,7 +28,7 @@ namespace marc
     using Math::Matrix4;
     using Renderer::MaterialConstantData;
 
-    constexpr uint16_t CURRENT_MARC_FILE_VERSION = 1u;
+    constexpr uint16_t CURRENT_MARC_FILE_VERSION = 2u;
 
     //
     // Supported compression formats.  See Region.
@@ -38,6 +38,7 @@ namespace marc
         None = 0,
         GDeflate = 1,
         Zlib = 2,
+        Zstd = 3,
     };
 
     //
@@ -92,16 +93,21 @@ namespace marc
 
     //
     // The Header is the fixed sized part of the file that contains references
-    // to the three main regions.
+    // to the CPU metadata and the CPU data.
     //
     struct Header
     {
         char Id[4];       // "MARC"
         uint16_t Version; // CURRENT_MARC_FILE_VERSION
 
-        // The unstructured GPU data is read entirely into a D3D12 buffer
-        // resource.
-        GpuRegion UnstructuredGpuData;
+        // The format MiniArchive was asked to use. Pieces that got bigger when
+        // compressed are stored uncompressed instead (see Region).
+        Compression Compression;
+
+        // No request on the GPU queue needed to load this archive writes more
+        // than this many bytes. MiniArchive's -maxrequestsize option sets it.
+        uint32_t MaxRequestSize;
+
         Region<struct CpuMetadataHeader> CpuMetadata;
         Region<struct CpuDataHeader> CpuData;
 
@@ -111,21 +117,49 @@ namespace marc
     };
 
     //
+    // Data that's too large for a single request is split into chunks. Chunk i
+    // is compressed on its own, and decompresses to the bytes that start at
+    // i * Header::MaxRequestSize. Only the last chunk can be smaller.
+    //
+    struct ChunkedRegion
+    {
+        uint32_t UncompressedSize;
+        uint32_t NumChunks;
+        Array<Region<void>> Chunks;
+    };
+
+    //
+    // Some rows of one subresource of a texture, loaded with a single
+    // DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION request.
+    //
+    // The Region box always covers whole blocks of the texture's format (4x4
+    // pixels for BC formats), even where that goes past the edge of the mip.
+    //
+    struct TextureBand
+    {
+        uint32_t Subresource;
+        D3D12_BOX Region;
+        GpuRegion Data;
+    };
+
+    //
     // Metadata about each texture, provides the information required in order
     // to load each texture.
     //
-    // Each region is loaded by a single request.  Since DirectStorage requests
-    // cannot be greated than the staging buffer size, care must be taken to
-    // ensure that no regions are larger than this.  Sometimes the entire MIP
-    // chain will not fit in the staging buffer, and so each texture is stored
-    // as a number of single MIPs, and then the remaining MIPs.
+    // Each region is loaded by a single request, so no region can be larger
+    // than the archive's MaxRequestSize. While the rest of a texture is larger
+    // than that, it is stored one subresource at a time, as bands of whole
+    // block rows. Once the rest fits, it is stored as a single region.
     //
     struct TextureMetadata
     {
         // The name of the file the texture was generated from.
         Ptr<char> Name;
-        uint32_t NumSingleMips;
-        Array<GpuRegion> SingleMips;
+        uint32_t NumBands;
+        Array<TextureBand> Bands;
+
+        // The region below holds every subresource from this one to the last.
+        uint32_t FirstRemainingSubresource;
         GpuRegion RemainingMips;
     };
 
@@ -140,6 +174,10 @@ namespace marc
         Array<D3D12_RESOURCE_DESC> TextureDescs;
 
         uint32_t NumMaterials;
+
+        // The unstructured GPU data is read entirely into a D3D12 buffer
+        // resource.
+        ChunkedRegion UnstructuredGpuData;
     };
 
     //

@@ -55,6 +55,19 @@ struct Metadata
     FILETIME ArchiveLastWriteTime = {};
     std::vector<ChunkMetadata> Chunks;
 
+    bool UsesGaclShuffleTransform() const noexcept
+    {
+        for (const ChunkMetadata& chunk : Chunks)
+        {
+            if (chunk.TransformType != 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     bool operator==(const Metadata& rhs) const noexcept
     {
         return UncompressedSize == rhs.UncompressedSize && CompressedSize == rhs.CompressedSize &&

@@ -28,23 +28,48 @@ struct DStorageTestContext
     com_ptr<ID3D12Resource> BufferResource;
     com_ptr<ID3D12Fence> Fence;
     ScopedHandle FenceEvent;
+    inline static bool PrintDecompressionPath = true;
 
-    DStorageTestContext(IDStorageFactory* factory, uint32_t stagingSizeMiB, uint32_t bufferSizeBytes)
+    static void ResetDecompressionPathOutput()
+    {
+        PrintDecompressionPath = true;
+    }
+
+    DStorageTestContext(
+        IDStorageFactory1* factory,
+        IDXGIAdapter* adapter,
+        uint32_t stagingSizeMiB,
+        uint32_t bufferSizeBytes,
+        DSTORAGE_COMPRESSION_FORMAT compressionFormat,
+        bool usesGaclShuffleTransform)
         : FenceEvent(CreateEvent(nullptr, FALSE, FALSE, nullptr))
     {
         // The staging buffer size must be set before any queues are created.
         StagingBufferSizeBytes = stagingSizeMiB * 1024 * 1024;
         check_hresult(factory->SetStagingBufferSize(StagingBufferSizeBytes));
 
-        check_hresult(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&Device)));
+        check_hresult(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&Device)));
 
-        DSTORAGE_QUEUE_DESC queueDesc{};
+        DSTORAGE_QUEUE_DESC1 queueDesc{};
         queueDesc.Capacity = DSTORAGE_MAX_QUEUE_CAPACITY;
         queueDesc.Priority = DSTORAGE_PRIORITY_NORMAL;
         queueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
         queueDesc.Device = Device.get();
+        queueDesc.CompressionFormat = compressionFormat;
+        queueDesc.UsesGaclShuffleTransform = usesGaclShuffleTransform;
 
-        check_hresult(factory->CreateQueue(&queueDesc, IID_PPV_ARGS(Queue.put())));
+        check_hresult(factory->CreateQueue1(&queueDesc, IID_PPV_ARGS(Queue.put())));
+
+        if (PrintDecompressionPath)
+        {
+            auto support = Queue.as<IDStorageQueue2>()->GetCompressionSupport(compressionFormat);
+            const char* path = support & DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED ? "GPU_OPTIMIZED" :
+                support & DSTORAGE_COMPRESSION_SUPPORT_GPU_FALLBACK                 ? "GPU_FALLBACK" :
+                support & DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK                 ? "CPU_FALLBACK" :
+                                                                                      "NONE";
+            std::cout << "DirectStorage decompression path: " << path << std::endl;
+            PrintDecompressionPath = false;
+        }
 
         D3D12_HEAP_PROPERTIES heapProps = {};
         heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;

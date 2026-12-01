@@ -10,9 +10,11 @@
 
 #include "Metadata.h"
 #include <dstorage.h>
+#include <dxgi.h>
 
 bool ValidateDecompression(
-    IDStorageFactory* factory,
+    IDStorageFactory1* factory,
+    IDXGIAdapter* adapter,
     uint32_t stagingSizeMiB,
     const wchar_t* compressedFilename,
     const wchar_t* uncompressedFilename,

@@ -20,8 +20,10 @@
 //
 // MarcFileManager keeps track of MarcFiles.
 //
-// It manages a single D3D12 heap that the MarcFiles use for storing their GPU
-// data as well as a range of GPU descriptors.
+// It manages the D3D12 heaps that the MarcFiles use for storing their GPU data,
+// as well as a range of GPU descriptors. Textures and buffers have separate
+// heaps. The buffers heap is created once all the metadata has loaded,
+// because its size comes from the metadata.
 //
 // Sets of MarcFiles can be loaded or unloaded.
 //
@@ -38,6 +40,7 @@ class MarcFileManager
 
     std::unique_ptr<MultiHeap> m_texturesHeap;
     std::unique_ptr<MultiHeap> m_buffersHeap;
+    uint64_t m_maxBuffersHeapSize = 0;
 
     DescriptorHandle m_baseTextureHandle;
     uint32_t m_nextDescriptorHandleIndex = 0;
@@ -54,6 +57,9 @@ class MarcFileManager
 
     MarcFile::DataSize m_currentSetSize{};
     size_t m_numLoadedModels;
+    uint32_t m_numRequests = 0;
+    uint32_t m_numFailedRequests = 0;
+    uint32_t m_loadNumber = 0;
 
     EventWait m_loadComplete;
 
@@ -80,6 +86,9 @@ public:
     struct LoadedDataSize : MarcFile::DataSize
     {
         size_t NumLoadedModels;
+        uint32_t NumRequests;
+        uint32_t NumFailedRequests;
+        uint32_t LargestRequestSize;
 
     };
     LoadedDataSize GetCurrentSetSize() const;
@@ -94,5 +103,6 @@ private:
 
     void OnLoadComplete();
 
+    void CreateBuffersHeap();
     void AllocateDescriptors();
 };

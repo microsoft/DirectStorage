@@ -21,9 +21,6 @@ using winrt::com_ptr;
 
 class Codec
 {
-    com_ptr<IDStorageCompressionCodec> m_gdeflateCodec;
-    com_ptr<IDStorageCompressionCodec> m_zstdCodec;
-
 #if USE_ZLIB
     com_ptr<IDStorageCompressionCodec> m_zlibCodec;
 #endif
@@ -33,20 +30,6 @@ class Codec
 public:
     Codec()
     {
-        // GDEFLATE's decompressor can go "wide" and use multiple threads to
-        // decompress a single request. However, as we want to compare this to
-        // ZLIB we only allow the codec to use a single thread.
-        constexpr uint32_t CODEC_THREADS = 1; // 0 means "use default"
-        check_hresult(DStorageCreateCompressionCodec(
-            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
-            CODEC_THREADS,
-            IID_PPV_ARGS(m_gdeflateCodec.put())));
-
-        check_hresult(DStorageCreateCompressionCodec(
-            DSTORAGE_COMPRESSION_FORMAT_ZSTD,
-            CODEC_THREADS,
-            IID_PPV_ARGS(m_zstdCodec.put())));
-
 #if USE_ZLIB
         m_zlibCodec = winrt::make<ZLibCodec>();
 #endif
@@ -70,24 +53,19 @@ public:
         {
             void* dest = GetDestination(request);
 
-            IDStorageCompressionCodec* codec;
-
-            switch (request.CompressionFormat)
-            {
-            case DSTORAGE_COMPRESSION_FORMAT_GDEFLATE:
-                codec = m_gdeflateCodec.get();
-                break;
-            case DSTORAGE_COMPRESSION_FORMAT_ZSTD:
-                codec = m_zstdCodec.get();
-                break;
+            IDStorageCompressionCodec* codec = nullptr;
 #if USE_ZLIB
-            case DSTORAGE_CUSTOM_COMPRESSION_0:
+            if (request.CompressionFormat == DSTORAGE_CUSTOM_COMPRESSION_0)
+            {
                 codec = m_zlibCodec.get();
-                break;
+            }
 #endif
-            default:
+
+            if (!codec)
+            {
                 std::terminate();
             }
+
             size_t actualDecompressedSize =
                 Decompress(codec, request.SrcBuffer, request.SrcSize, dest, request.DstSize);
 
@@ -138,19 +116,26 @@ class CustomDecompression
     std::deque<DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST> m_requests;
 
 public:
-    CustomDecompression(IDStorageFactory* factory, int numThreads)
+    CustomDecompression(IDStorageFactory* factory, uint32_t numThreads)
     {
         check_hresult(factory->QueryInterface(IID_PPV_ARGS(m_queue.put())));
 
         m_tpWait = CreateThreadpoolWait(OnDecompressionRequestsReady, this, nullptr);
         SetWaitForDecompressionRequest();
 
-        if (numThreads > 0)
+        try
         {
-            for (int i = 0; i < numThreads; ++i)
+            for (uint32_t i = 0; i < numThreads; ++i)
             {
                 m_threads.emplace_back([this] { Thread(); });
             }
+        }
+        catch (...)
+        {
+            WaitForThreadpoolWaitCallbacks(m_tpWait, TRUE);
+            CloseThreadpoolWait(m_tpWait);
+            StopThreads();
+            throw;
         }
     }
 
@@ -159,6 +144,12 @@ public:
         WaitForThreadpoolWaitCallbacks(m_tpWait, TRUE);
         CloseThreadpoolWait(m_tpWait);
 
+        StopThreads();
+    }
+
+private:
+    void StopThreads()
+    {
         std::unique_lock lock(m_mutex);
         m_quit = true;
         lock.unlock();
@@ -167,11 +158,11 @@ public:
 
         for (auto& thread : m_threads)
         {
-            thread.join();
+            if (thread.joinable())
+                thread.join();
         }
     }
 
-private:
     void SetWaitForDecompressionRequest()
     {
         SetThreadpoolWait(m_tpWait, m_queue->GetEvent(), nullptr);
@@ -228,7 +219,7 @@ private:
             DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST request;
 
             std::unique_lock lock(m_mutex);
-            m_cv.wait(lock);
+            m_cv.wait(lock, [this] { return m_quit || !m_requests.empty(); });
 
             if (m_quit)
                 return;

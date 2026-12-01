@@ -45,7 +45,8 @@ void SaveValidationFailureDump(
 }
 
 bool ValidateDecompression(
-    IDStorageFactory* factory,
+    IDStorageFactory1* factory,
+    IDXGIAdapter* adapter,
     uint32_t stagingSizeMiB,
     const wchar_t* compressedFilename,
     const wchar_t* uncompressedFilename,
@@ -61,7 +62,13 @@ bool ValidateDecompression(
         return false;
     }
 
-    DStorageTestContext ctx(factory, stagingSizeMiB, metadata.UncompressedSize);
+    DStorageTestContext ctx(
+        factory,
+        adapter,
+        stagingSizeMiB,
+        metadata.UncompressedSize,
+        compressionFormat,
+        metadata.UsesGaclShuffleTransform());
     if (metadata.LargestCompressedChunkSize > ctx.StagingBufferSizeBytes)
     {
         std::cout << "  Validation: staging buffer too small, skipping." << std::endl;
