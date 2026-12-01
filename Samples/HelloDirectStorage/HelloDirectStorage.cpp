@@ -49,7 +49,7 @@ int wmain(int argc, wchar_t* argv[])
     com_ptr<ID3D12Device> device;
     check_hresult(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device)));
 
-    com_ptr<IDStorageFactory> factory;
+    com_ptr<IDStorageFactory1> factory;
     check_hresult(DStorageGetFactory(IID_PPV_ARGS(factory.put())));
 
     com_ptr<IDStorageFile> file;
@@ -68,14 +68,16 @@ int wmain(int argc, wchar_t* argv[])
 
     // Create a DirectStorage queue which will be used to load data into a
     // buffer on the GPU.
-    DSTORAGE_QUEUE_DESC queueDesc{};
+    DSTORAGE_QUEUE_DESC1 queueDesc{};
     queueDesc.Capacity = DSTORAGE_MAX_QUEUE_CAPACITY;
     queueDesc.Priority = DSTORAGE_PRIORITY_NORMAL;
     queueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
     queueDesc.Device = device.get();
+    queueDesc.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+    queueDesc.UsesGaclShuffleTransform = FALSE;
 
     com_ptr<IDStorageQueue> queue;
-    check_hresult(factory->CreateQueue(&queueDesc, IID_PPV_ARGS(queue.put())));
+    check_hresult(factory->CreateQueue1(&queueDesc, IID_PPV_ARGS(queue.put())));
 
     // Create the ID3D12Resource buffer which will be populated with the file's contents
     D3D12_HEAP_PROPERTIES bufferHeapProps = {};

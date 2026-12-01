@@ -23,6 +23,7 @@
 #include <SSAO.h>
 #include <ShadowCamera.h>
 
+#include <fstream>
 #include <optional>
 #include <random>
 
@@ -115,40 +116,100 @@ static std::filesystem::path GetExecutableDirectory()
     return std::filesystem::path(moduleFilename).remove_filename();
 }
 
+// The values of -compression, in marc::Compression order.
+static wchar_t const* const CompressionNames[] = {L"none", L"gdeflate", L"zlib", L"zstd"};
+
+static wchar_t const* GetCompressionName(marc::Compression compression)
+{
+    auto index = static_cast<size_t>(compression);
+    return index < std::size(CompressionNames) ? CompressionNames[index] : L"unknown";
+}
+
+static std::optional<marc::Compression> ParseCompression(std::wstring const& name)
+{
+    for (size_t i = 0; i < std::size(CompressionNames); ++i)
+    {
+        if (_wcsicmp(name.c_str(), CompressionNames[i]) == 0)
+            return static_cast<marc::Compression>(i);
+    }
+    return std::nullopt;
+}
+
+//
+// Each run loads archives in one format only. This reads a .marc file's
+// header to see if this run can load it, and if not, prints why.
+//
+static bool CanLoad(std::filesystem::path const& path, marc::Compression compression)
+{
+    marc::Header header{};
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open())
+    {
+        printf("%ls: can't be opened\n", path.c_str());
+        return false;
+    }
+
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+
+    if (!file || memcmp(header.Id, "MARC", sizeof(header.Id)) != 0)
+    {
+        printf("%ls: not a .marc archive\n", path.c_str());
+        return false;
+    }
+
+    if (header.Version != marc::CURRENT_MARC_FILE_VERSION)
+    {
+        printf(
+            "%ls: archive version %d, this demo needs version %d - rebuild it with MiniArchive\n",
+            path.c_str(),
+            header.Version,
+            marc::CURRENT_MARC_FILE_VERSION);
+        return false;
+    }
+
+    if (header.Compression != compression)
+    {
+        printf(
+            "%ls: %ls archive, skipped - use -compression %ls to load it\n",
+            path.c_str(),
+            GetCompressionName(header.Compression),
+            GetCompressionName(header.Compression));
+        return false;
+    }
+
+    return true;
+}
+
+[[noreturn]] static void ExitNoArchivesToLoad(marc::Compression compression)
+{
+    printf("No %ls archives to load\n", GetCompressionName(compression));
+    std::exit(1);
+}
+
 void BulkLoadDemo::Startup()
 {
-    InitializeCpuPerformanceMonitor();
+    // This run loads archives in one format, chosen with -compression, and its
+    // queues declare that format.
+    std::wstring compressionName = L"gdeflate";
+    CommandLineArgs::GetString(L"compression", compressionName);
 
-    FXAA::Enable = false;
-    PostEffects::EnableHDR = true;
-    PostEffects::EnableAdaptation = true;
-    SSAO::Enable = true;
-    EngineProfiling::DrawFrameRate = false;
+    std::optional<marc::Compression> compression = ParseCompression(compressionName);
+    if (!compression)
+    {
+        printf("Unknown -compression value '%ls' - use gdeflate, zstd, zlib or none\n", compressionName.c_str());
+        std::exit(1);
+    }
 
-    uint32_t enableGpuDecompression = 1;
-    CommandLineArgs::GetInteger(L"gpu-decompression", enableGpuDecompression);
-
-    m_enableGpuDecompression = !!enableGpuDecompression;
-
-    InitializeDStorage(!m_enableGpuDecompression);
-    Renderer::Initialize();
-
-    m_camera.SetZRange(1.0f, 10000.0f);
-
+    // Find the archives to load before setting up DirectStorage and the
+    // renderer, so a run with none exits straight away.
     std::filesystem::path executableDirectory = GetExecutableDirectory();
-    LoadIblTextures(executableDirectory);
-
-    // Construct the MarcFileManager.  This is deferred until after the renderer
-    // has been initialized.
-    m_marcFiles.emplace();
-
-    // Figure out what mode we're running in, and add the appropriate files.
     std::vector<std::wstring> filesToLoad;
 
     std::wstring param;
     if (CommandLineArgs::GetString(L"model", param))
     {
-        filesToLoad.push_back(std::move(param));
+        if (CanLoad(param, *compression))
+            filesToLoad.push_back(std::move(param));
     }
     else if (CommandLineArgs::GetString(L"dir", param))
     {
@@ -160,7 +221,7 @@ void BulkLoadDemo::Startup()
 
                 fname.make_preferred();
 
-                if (fname.extension() == ".marc")
+                if (fname.extension() == ".marc" && CanLoad(fname, *compression))
                 {
                     filesToLoad.push_back(fname.wstring());
                 }
@@ -180,12 +241,15 @@ void BulkLoadDemo::Startup()
 
                 fname.make_preferred();
 
-                if (fname.extension() == ".marc")
+                if (fname.extension() == ".marc" && CanLoad(fname, *compression))
                 {
                     localMarcFiles.push_back(fname);
                 }
             }
         }
+
+        if (localMarcFiles.empty())
+            ExitNoArchivesToLoad(*compression);
 
         // load multiple instances of these files
         constexpr size_t numInstances = 1024;
@@ -197,6 +261,33 @@ void BulkLoadDemo::Startup()
             }
         }
     }
+
+    if (filesToLoad.empty())
+        ExitNoArchivesToLoad(*compression);
+
+    InitializeCpuPerformanceMonitor();
+
+    FXAA::Enable = false;
+    PostEffects::EnableHDR = true;
+    PostEffects::EnableAdaptation = true;
+    SSAO::Enable = true;
+    EngineProfiling::DrawFrameRate = false;
+
+    uint32_t enableGpuDecompression = 1;
+    CommandLineArgs::GetInteger(L"gpu-decompression", enableGpuDecompression);
+
+    m_enableGpuDecompression = !!enableGpuDecompression;
+
+    InitializeDStorage(!m_enableGpuDecompression, ToCompressionFormat(*compression));
+    Renderer::Initialize();
+
+    m_camera.SetZRange(1.0f, 10000.0f);
+
+    LoadIblTextures(executableDirectory);
+
+    // Construct the MarcFileManager.  This is deferred until after the renderer
+    // has been initialized.
+    m_marcFiles.emplace();
 
     // Add all the files
     for (auto& f : filesToLoad)
@@ -581,15 +672,23 @@ void BulkLoadDemo::RenderUI(GraphicsContext& gfxContext)
             text.DrawFormattedString(
                 "    GDeflate: %7.2f MB (%s decompression)\n",
                 s.GDeflateByteCount / 1000.0f / 1000.0f,
-                m_enableGpuDecompression ? "GPU" : "CPU");
+                GetDecompressionPath());
 
         if (s.ZLibByteCount > 0)
             text.DrawFormattedString("        Zlib: %7.2f MB\n", s.ZLibByteCount / 1000.0f / 1000.0f);
+
+        if (s.ZstdByteCount > 0)
+            text.DrawFormattedString(
+                "        Zstd: %7.2f MB (%s decompression)\n",
+                s.ZstdByteCount / 1000.0f / 1000.0f,
+                GetDecompressionPath());
 
         text.NewLine();
 
         text.DrawFormattedString("              %7u models\n", s.NumLoadedModels);
         text.DrawFormattedString("              %7d textures\n", s.NumTextureHandles);
+        text.DrawFormattedString("              %7u requests, %u failed\n", s.NumRequests, s.NumFailedRequests);
+        text.DrawFormattedString("              %7u bytes largest GPU queue request\n", s.LargestRequestSize);
     }
 
     text.End();

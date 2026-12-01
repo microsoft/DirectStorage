@@ -56,7 +56,7 @@ public:
         heapDesc.Flags = flags;
         heapDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-        size_t totalHeaps = (totalSize / PerHeapAllocationSize) + 1;
+        size_t totalHeaps = (totalSize + PerHeapAllocationSize - 1) / PerHeapAllocationSize;
         m_heaps.reserve(totalHeaps);
 
         uint64_t bytesAllocated = 0;
@@ -126,7 +126,7 @@ private:
     {
         for (auto& heapEntry : heaps)
         {
-            if (Math::AlignUp(heapEntry.NextLocalOffset + sizeInBytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) <
+            if (Math::AlignUp(heapEntry.NextLocalOffset + sizeInBytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) <=
                 heapEntry.HeapSizeInBytes)
                 return &heapEntry;
         }

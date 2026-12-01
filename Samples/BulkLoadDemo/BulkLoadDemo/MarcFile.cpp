@@ -22,7 +22,7 @@
 using Graphics::g_Device;
 using namespace Math;
 
-static DSTORAGE_COMPRESSION_FORMAT ToCompressionFormat(marc::Compression compression)
+DSTORAGE_COMPRESSION_FORMAT ToCompressionFormat(marc::Compression compression)
 {
     using marc::Compression;
 
@@ -36,6 +36,9 @@ static DSTORAGE_COMPRESSION_FORMAT ToCompressionFormat(marc::Compression compres
 
     case Compression::Zlib:
         return CUSTOM_COMPRESSION_FORMAT_ZLIB;
+
+    case Compression::Zstd:
+        return DSTORAGE_COMPRESSION_FORMAT_ZSTD;
 
     default:
         throw std::runtime_error("Unknown marc::Compression value");
@@ -67,13 +70,20 @@ MarcFile::MarcFile(std::filesystem::path const& path)
 
 MarcFile::~MarcFile()
 {
-    m_cpuDataLoaded.Close();
-    m_gpuDataLoaded.Close();
+    StopCallbacks();
 
     // All requests created for this instance are tagged with 'this', so we can
     // cancel any outstanding requests.
     g_dsSystemMemoryQueue->CancelRequestsWithTag(0xFFFFFFFFFFFFll, reinterpret_cast<uint64_t>(this));
     g_dsGpuQueue->CancelRequestsWithTag(0xFFFFFFFFFFFFll, reinterpret_cast<uint64_t>(this));
+}
+
+void MarcFile::StopCallbacks()
+{
+    m_headerLoaded.Close();
+    m_cpuMetadataLoaded.Close();
+    m_cpuDataLoaded.Close();
+    m_gpuDataLoaded.Close();
 }
 
 //
@@ -139,11 +149,12 @@ void MarcFile::OnCpuMetadataLoaded()
 
     Fixup(m_cpuMetadata, m_cpuMetadata->Textures.Data);
     Fixup(m_cpuMetadata, m_cpuMetadata->TextureDescs.Data);
+    Fixup(m_cpuMetadata, m_cpuMetadata->UnstructuredGpuData.Chunks.Data);
 
     for (uint32_t i = 0; i < m_cpuMetadata->NumTextures; ++i)
     {
         Fixup(m_cpuMetadata, m_cpuMetadata->Textures[i].Name);
-        Fixup(m_cpuMetadata, m_cpuMetadata->Textures[i].SingleMips.Data);
+        Fixup(m_cpuMetadata, m_cpuMetadata->Textures[i].Bands.Data);
     }
 
     ComPtr<ID3D12Device4> device4;
@@ -223,7 +234,7 @@ void MarcFile::LoadGpuData(
     m_gpuBuffer = EnqueueReadBufferRegion(
         buffersAllocation.Heap.Get(),
         buffersAllocation.Offset,
-        m_header.UnstructuredGpuData);
+        m_cpuMetadata->UnstructuredGpuData);
 
     g_dsGpuQueue->EnqueueStatus(m_statusArray.Get(), static_cast<uint32_t>(StatusArrayEntry::GpuData));
 
@@ -464,7 +475,7 @@ void MarcFile::EnqueueRead(uint64_t offset, T* dest)
     r.UncompressedSize = r.Destination.Memory.Size;
     r.CancellationTag = reinterpret_cast<uint64_t>(this);
 
-    g_dsSystemMemoryQueue->EnqueueRequest(&r);
+    EnqueueRequest(g_dsSystemMemoryQueue.Get(), r);
 }
 
 //
@@ -491,23 +502,24 @@ MemoryRegion<T> MarcFile::EnqueueReadMemoryRegion(marc::Region<T> const& region)
     r.UncompressedSize = r.Destination.Memory.Size;
     r.CancellationTag = reinterpret_cast<uint64_t>(this);
 
-    g_dsSystemMemoryQueue->EnqueueRequest(&r);
+    EnqueueRequest(g_dsSystemMemoryQueue.Get(), r);
 
     return dest;
 }
 
 //
 // Reads a given region into a D3D12 Buffer.  This buffer is placed at the
-// specified heap+offest.
+// specified heap+offest. Chunk i of the region is read to byte
+// i * MaxRequestSize of the buffer.
 //
 ComPtr<ID3D12Resource> MarcFile::EnqueueReadBufferRegion(
     ID3D12Heap* heap,
     uint64_t offset,
-    marc::GpuRegion const& region)
+    marc::ChunkedRegion const& region)
 {
     ComPtr<ID3D12Resource> resource;
 
-    D3D12_RESOURCE_DESC bufferDesc = CD3DX12_RESOURCE_DESC::Buffer(m_header.UnstructuredGpuData.UncompressedSize);
+    D3D12_RESOURCE_DESC bufferDesc = CD3DX12_RESOURCE_DESC::Buffer(region.UncompressedSize);
     CheckHR(g_Device->CreatePlacedResource(heap, offset, &bufferDesc, 
         D3D12_RESOURCE_STATE_COMMON,
         nullptr,
@@ -515,20 +527,16 @@ ComPtr<ID3D12Resource> MarcFile::EnqueueReadBufferRegion(
     if (!IsOk())
         std::abort();
 
-    DSTORAGE_REQUEST r{};
-    r.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-    r.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
-    r.Options.CompressionFormat = ToCompressionFormat(region.Compression);
-    r.Source.File.Source = m_file.Get();
-    r.Source.File.Offset = region.Data.Offset;
-    r.Source.File.Size = region.CompressedSize;
-    r.Destination.Buffer.Offset = 0;
-    r.Destination.Buffer.Resource = resource.Get();
-    r.Destination.Buffer.Size = region.UncompressedSize;
-    r.UncompressedSize = r.Destination.Buffer.Size;
-    r.CancellationTag = reinterpret_cast<uint64_t>(this);
+    for (uint32_t i = 0; i < region.NumChunks; ++i)
+    {
+        DSTORAGE_REQUEST r = BuildRequestForRegion(region.Chunks[i]);
+        r.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_BUFFER;
+        r.Destination.Buffer.Offset = static_cast<uint64_t>(i) * m_header.MaxRequestSize;
+        r.Destination.Buffer.Resource = resource.Get();
+        r.Destination.Buffer.Size = r.UncompressedSize;
 
-    g_dsGpuQueue->EnqueueRequest(&r);
+        EnqueueRequest(g_dsGpuQueue.Get(), r);
+    }
 
     return resource;
 }
@@ -562,23 +570,17 @@ ComPtr<ID3D12Resource> MarcFile::EnqueueReadTexture(
     // See comment around TextureMetadata in MarcFileFormat.h for more
     // information on this structure.
 
-    for (uint32_t i = 0; i < textureMetadata.NumSingleMips; ++i)
+    for (uint32_t i = 0; i < textureMetadata.NumBands; ++i)
     {
-        marc::GpuRegion const& region = textureMetadata.SingleMips[i];
+        marc::TextureBand const& band = textureMetadata.Bands[i];
 
-        DSTORAGE_REQUEST r = BuildRequestForRegion(region);
+        DSTORAGE_REQUEST r = BuildRequestForRegion(band.Data);
         r.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION;
         r.Destination.Texture.Resource = resource.Get();
-        r.Destination.Texture.SubresourceIndex = i;
+        r.Destination.Texture.SubresourceIndex = band.Subresource;
+        r.Destination.Texture.Region = band.Region;
 
-        D3D12_BOX destBox{};
-        destBox.right = static_cast<uint32_t>(desc.Width >> i);
-        destBox.bottom = desc.Height >> i;
-        destBox.back = 1;
-
-        r.Destination.Texture.Region = destBox;
-
-        g_dsGpuQueue->EnqueueRequest(&r);
+        EnqueueRequest(g_dsGpuQueue.Get(), r);
     }
 
     if (textureMetadata.RemainingMips.UncompressedSize != 0)
@@ -586,8 +588,8 @@ ComPtr<ID3D12Resource> MarcFile::EnqueueReadTexture(
         DSTORAGE_REQUEST r = BuildRequestForRegion(textureMetadata.RemainingMips);
         r.Options.DestinationType = DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES;
         r.Destination.MultipleSubresources.Resource = resource.Get();
-        r.Destination.MultipleSubresources.FirstSubresource = textureMetadata.NumSingleMips;
-        g_dsGpuQueue->EnqueueRequest(&r);
+        r.Destination.MultipleSubresources.FirstSubresource = textureMetadata.FirstRemainingSubresource;
+        EnqueueRequest(g_dsGpuQueue.Get(), r);
     }
 
     return resource;
@@ -682,15 +684,14 @@ MarcFile::DataSize MarcFile::GetRequiredDataSize() const
         throw std::runtime_error("GetRequiredDataSize called before metadata is ready");
 
     DataSize size{};
-    size.TexturesByteCount =
-        Math::AlignUp(m_overallTextureAllocationInfo.SizeInBytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
-    size.BuffersByteCount = m_header.UnstructuredGpuData.UncompressedSize;
+    size.BuffersByteCount = m_cpuMetadata->UnstructuredGpuData.UncompressedSize;
     size.CpuByteCount = m_header.CpuData.UncompressedSize;
     size.GpuAlignment = m_overallTextureAllocationInfo.Alignment;
     size.NumTextureHandles = m_cpuMetadata->NumMaterials * kNumTextures;
 
     size.GDeflateByteCount = 0;
     size.ZLibByteCount = 0;
+    size.ZstdByteCount = 0;
 
     auto accumulateSize = [&size](auto const& region)
     {
@@ -708,12 +709,18 @@ MarcFile::DataSize MarcFile::GetRequiredDataSize() const
             size.ZLibByteCount += region.UncompressedSize;
             break;
 
+        case marc::Compression::Zstd:
+            size.ZstdByteCount += region.UncompressedSize;
+            break;
+
         default:
             std::abort();
         }
     };
 
-    accumulateSize(m_header.UnstructuredGpuData);
+    for (uint32_t i = 0; i < m_cpuMetadata->UnstructuredGpuData.NumChunks; ++i)
+        accumulateSize(m_cpuMetadata->UnstructuredGpuData.Chunks[i]);
+
     accumulateSize(m_header.CpuData);
 
     size.TexturesByteCount = 0;
@@ -722,10 +729,10 @@ MarcFile::DataSize MarcFile::GetRequiredDataSize() const
     {
         auto& texture = m_cpuMetadata->Textures[textureIndex];
 
-        for (uint32_t singleMipIndex = 0; singleMipIndex < texture.NumSingleMips; ++singleMipIndex)
+        for (uint32_t bandIndex = 0; bandIndex < texture.NumBands; ++bandIndex)
         {
-            accumulateSize(texture.SingleMips[singleMipIndex]);
-            size.TexturesByteCount += texture.SingleMips[singleMipIndex].UncompressedSize;
+            accumulateSize(texture.Bands[bandIndex].Data);
+            size.TexturesByteCount += texture.Bands[bandIndex].Data.UncompressedSize;
         }
 
         accumulateSize(texture.RemainingMips);

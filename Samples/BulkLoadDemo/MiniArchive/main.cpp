@@ -18,6 +18,7 @@
 #include <dstorage.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -44,7 +45,7 @@ static std::remove_reference_t<T> Compress(marc::Compression compression, T&& so
     else
     {
         size_t maxSize;
-        if (compression == marc::Compression::GDeflate)
+        if (compression == marc::Compression::GDeflate || compression == marc::Compression::Zstd)
             maxSize = g_bufferCompression->CompressBufferBound(static_cast<uint32_t>(source.size()));
         else if (compression == marc::Compression::Zlib)
             maxSize = static_cast<size_t>(compressBound(static_cast<uLong>(source.size())));
@@ -58,7 +59,7 @@ static std::remove_reference_t<T> Compress(marc::Compression compression, T&& so
 
         HRESULT compressionResult = S_OK;
 
-        if (compression == marc::Compression::GDeflate)
+        if (compression == marc::Compression::GDeflate || compression == marc::Compression::Zstd)
         {
             compressionResult = g_bufferCompression->CompressBuffer(
                 reinterpret_cast<const void*>(source.data()),
@@ -116,7 +117,7 @@ marc::Array<typename CONTAINER::value_type> WriteArray(std::ostream& s, CONTAINE
     auto pos = s.tellp();
     WriteArray(s, data.data(), data.size());
 
-    marc::Array<typename CONTAINER::value_type> array;
+    marc::Array<typename CONTAINER::value_type> array{};
     array.Data.Offset = static_cast<uint32_t>(pos);
 
     return array;
@@ -263,7 +264,7 @@ namespace
         std::ostream& m_out;
         Compression m_compression;
         TexConversionFlags m_extraTextureFlags;
-        uint32_t m_stagingBufferSizeBytes;
+        uint32_t m_maxRequestSize;
         glTF::Asset const& m_asset;
         Renderer::ModelData const& m_modelData;
 
@@ -273,22 +274,24 @@ namespace
 
         struct TextureMetadata
         {
-            std::vector<marc::GpuRegion> SingleMips;
+            std::vector<marc::TextureBand> Bands;
+            uint32_t FirstRemainingSubresource;
             marc::GpuRegion RemainingMips;
         };
 
         std::vector<TextureMetadata> m_textureMetadata;
         std::vector<D3D12_RESOURCE_DESC> m_textureDescs;
+        std::vector<Region<void>> m_unstructuredGpuDataChunks;
 
         Exporter(
             std::ostream& out,
             Compression compression,
             TexConversionFlags extraTextureFlags,
-            uint32_t stagingBufferSizeBytes,
+            uint32_t maxRequestSize,
             glTF::Asset const& asset,
             Renderer::ModelData const& modelData)
             : m_out(out)
-            , m_stagingBufferSizeBytes(stagingBufferSizeBytes)
+            , m_maxRequestSize(maxRequestSize)
             , m_compression(compression)
             , m_extraTextureFlags(extraTextureFlags)
             , m_asset(asset)
@@ -303,12 +306,14 @@ namespace
 
         void Export()
         {
-            Header header;
+            Header header{};
             header.Id[0] = 'M';
             header.Id[1] = 'A';
             header.Id[2] = 'R';
             header.Id[3] = 'C';
             header.Version = marc::CURRENT_MARC_FILE_VERSION;
+            header.Compression = m_compression;
+            header.MaxRequestSize = m_maxRequestSize;
             Set(header.BoundingSphere, m_modelData.m_BoundingSphere);
             Set(header.MinPos, m_modelData.m_BoundingBox.GetMin());
             Set(header.MaxPos, m_modelData.m_BoundingBox.GetMax());
@@ -316,7 +321,7 @@ namespace
             auto [fixupHeader] = WriteStruct(m_out, &header, &header);
 
             WriteTextures();
-            header.UnstructuredGpuData = WriteUnstructuredGpuData();
+            WriteUnstructuredGpuData();
             header.CpuMetadata = WriteCpuMetadata();
             header.CpuData = WriteCpuData();
 
@@ -409,7 +414,7 @@ namespace
 
             auto const totalSubresourceCount = CD3DX12_RESOURCE_DESC(desc).Subresources(m_device.Get());
 
-            std::vector<GpuRegion> regions;
+            std::vector<marc::TextureBand> bands;
 
             std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(totalSubresourceCount);
             std::vector<UINT> numRows(totalSubresourceCount);
@@ -429,38 +434,9 @@ namespace
                 rowSizes.data(),
                 &totalBytes);
 
-            while (totalBytes > m_stagingBufferSizeBytes)
+            while (totalBytes > m_maxRequestSize)
             {
-                m_device->GetCopyableFootprints(
-                    &desc,
-                    currentSubresource,
-                    1,
-                    0,
-                    layouts.data(),
-                    numRows.data(),
-                    rowSizes.data(),
-                    &totalBytes);
-
-                if (totalBytes > m_stagingBufferSizeBytes)
-                {
-                    std::cout << "Mip " << currentSubresource << " won't fit in the staging buffer.\n"
-                              << "Try adding -stagingbuffersize=" << ((totalBytes + 1024 * 1024 - 1) / 1024 / 1024)
-                              << " to the command-line" << std::endl;
-                    std::exit(1);
-                }
-
-                std::stringstream regionName;
-                regionName << name << " mip " << currentSubresource;
-
-                regions.push_back(WriteTextureRegion(
-                    currentSubresource,
-                    1,
-                    layouts,
-                    numRows,
-                    rowSizes,
-                    totalBytes,
-                    subresources,
-                    regionName.str()));
+                WriteTextureBands(desc, currentSubresource, subresources[currentSubresource], name, bands);
 
                 ++currentSubresource;
 
@@ -476,6 +452,10 @@ namespace
                         rowSizes.data(),
                         &totalBytes);
                 }
+                else
+                {
+                    totalBytes = 0;
+                }
             }
 
             marc::GpuRegion remainingMipsRegion{};
@@ -484,6 +464,7 @@ namespace
             {
                 std::stringstream regionName;
                 regionName << name << " mips " << currentSubresource << " to " << totalSubresourceCount;
+                CheckRequestSize(totalBytes, regionName.str());
                 remainingMipsRegion = WriteTextureRegion(
                     currentSubresource,
                     totalSubresourceCount - currentSubresource,
@@ -496,7 +477,8 @@ namespace
             }
 
             TextureMetadata textureMetadata;
-            textureMetadata.SingleMips = std::move(regions);
+            textureMetadata.Bands = std::move(bands);
+            textureMetadata.FirstRemainingSubresource = currentSubresource;
             textureMetadata.RemainingMips = remainingMipsRegion;
 
             m_textureMetadata.push_back(std::move(textureMetadata));
@@ -504,7 +486,94 @@ namespace
             m_textureDescs.push_back(desc);
         }
 
-        GpuRegion WriteUnstructuredGpuData()
+        //
+        // Writes one subresource as bands of whole block rows (4 pixel rows for
+        // BC formats), each small enough to load with a single request. A
+        // band's data is laid out like a copyable footprint of its box, which
+        // is those rows of the subresource's own footprint.
+        //
+        void WriteTextureBands(
+            D3D12_RESOURCE_DESC const& desc,
+            uint32_t subresource,
+            D3D12_SUBRESOURCE_DATA const& subresourceData,
+            std::string const& name,
+            std::vector<marc::TextureBand>& bands)
+        {
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+            UINT numRows = 0;
+            UINT64 rowSize = 0;
+            m_device->GetCopyableFootprints(&desc, subresource, 1, 0, &layout, &numRows, &rowSize, nullptr);
+
+            D3D12_SUBRESOURCE_FOOTPRINT const& footprint = layout.Footprint;
+            UINT const blockHeight = footprint.Height / numRows;
+
+            // 3D subresources aren't split into bands, so each must fit in a
+            // single request.
+            UINT const rowsPerBand =
+                (footprint.Depth > 1) ? numRows : std::max(1u, m_maxRequestSize / footprint.RowPitch);
+
+            for (UINT firstRow = 0; firstRow < numRows; firstRow += rowsPerBand)
+            {
+                UINT const bandRows = std::min(rowsPerBand, numRows - firstRow);
+
+                marc::TextureBand band{};
+                band.Subresource = subresource;
+                band.Region.left = 0;
+                band.Region.top = firstRow * blockHeight;
+                band.Region.front = 0;
+                band.Region.right = footprint.Width;
+                band.Region.bottom = (firstRow + bandRows) * blockHeight;
+                band.Region.back = footprint.Depth;
+
+                D3D12_RESOURCE_DESC bandDesc = desc;
+                bandDesc.Width = band.Region.right;
+                bandDesc.Height = band.Region.bottom - band.Region.top;
+                bandDesc.DepthOrArraySize = static_cast<UINT16>(footprint.Depth);
+                bandDesc.MipLevels = 1;
+
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT bandLayout{};
+                UINT64 bandBytes = 0;
+                m_device->GetCopyableFootprints(&bandDesc, 0, 1, 0, &bandLayout, nullptr, nullptr, &bandBytes);
+
+                std::stringstream bandName;
+                bandName << name << " subresource " << subresource << " rows " << band.Region.top << " to "
+                         << band.Region.bottom;
+                CheckRequestSize(bandBytes, bandName.str());
+
+                std::vector<char> data(bandBytes);
+
+                D3D12_MEMCPY_DEST memcpyDest{};
+                memcpyDest.pData = data.data();
+                memcpyDest.RowPitch = bandLayout.Footprint.RowPitch;
+                memcpyDest.SlicePitch = bandLayout.Footprint.RowPitch * bandRows;
+
+                D3D12_SUBRESOURCE_DATA source = subresourceData;
+                source.pData = static_cast<char const*>(subresourceData.pData) + firstRow * subresourceData.RowPitch;
+
+                MemcpySubresource(&memcpyDest, &source, static_cast<SIZE_T>(rowSize), bandRows, footprint.Depth);
+
+                band.Data = WriteRegion<void>(data, bandName.str().c_str());
+                bands.push_back(band);
+            }
+        }
+
+        //
+        // Every piece of a texture is loaded by a single request on the GPU
+        // queue, so none may be larger than the archive's request size.
+        //
+        void CheckRequestSize(uint64_t size, std::string const& name) const
+        {
+            if (size > m_maxRequestSize)
+            {
+                std::cout << name << " is " << size << " bytes, but no request on the GPU queue may be larger than "
+                          << m_maxRequestSize << " bytes." << std::endl;
+                std::cout << "Try adding -maxrequestsize=" << ((size + 1024 - 1) / 1024) << " to the command-line"
+                          << std::endl;
+                std::exit(1);
+            }
+        }
+
+        void WriteUnstructuredGpuData()
         {
             std::stringstream s;
 
@@ -516,7 +585,13 @@ namespace
                                                D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
                                                .Offset;
 
-            return WriteRegion<void>(s.str(), "GPU Data");
+            std::string const data = s.str();
+            for (size_t offset = 0; offset < data.size(); offset += m_maxRequestSize)
+            {
+                std::string const name = "GPU Data chunk " + std::to_string(m_unstructuredGpuDataChunks.size());
+                m_unstructuredGpuDataChunks.push_back(
+                    WriteRegion<void>(data.substr(offset, m_maxRequestSize), name.c_str()));
+            }
         }
 
         template<typename T, typename C>
@@ -542,7 +617,7 @@ namespace
                 }
             }
 
-            Region<T> r;
+            Region<T> r{};
             r.Compression = compression;
             r.Data.Offset = static_cast<uint32_t>(m_out.tellp());
             r.CompressedSize = static_cast<uint32_t>(compressedRegion.size());
@@ -565,6 +640,8 @@ namespace
                     return "GDeflate";
                 case Compression::Zlib:
                     return "Zlib";
+                case Compression::Zstd:
+                    return "Zstd";
                 default:
                     throw std::runtime_error("Unknown compression format");
                 }
@@ -602,8 +679,9 @@ namespace
                 metadata.Name = WriteArray(s, m_modelData.m_TextureNames[i]).Data;
                 s.put(0); // null terminate the name string
 
-                metadata.NumSingleMips = static_cast<uint32_t>(m_textureMetadata[i].SingleMips.size());
-                metadata.SingleMips = WriteArray(s, m_textureMetadata[i].SingleMips);
+                metadata.NumBands = static_cast<uint32_t>(m_textureMetadata[i].Bands.size());
+                metadata.Bands = WriteArray(s, m_textureMetadata[i].Bands);
+                metadata.FirstRemainingSubresource = m_textureMetadata[i].FirstRemainingSubresource;
                 metadata.RemainingMips = m_textureMetadata[i].RemainingMips;
                 textureMetadata.push_back(metadata);
             }
@@ -612,6 +690,11 @@ namespace
             header.TextureDescs = WriteArray(s, m_textureDescs);
 
             header.NumMaterials = static_cast<uint32_t>(m_modelData.m_MaterialConstants.size());
+
+            header.UnstructuredGpuData.NumChunks = static_cast<uint32_t>(m_unstructuredGpuDataChunks.size());
+            header.UnstructuredGpuData.Chunks = WriteArray(s, m_unstructuredGpuDataChunks);
+            for (auto const& chunk : m_unstructuredGpuDataChunks)
+                header.UnstructuredGpuData.UncompressedSize += chunk.UncompressedSize;
 
             // Fixup the CPU data header
             fixupHeader.Set(s, header);
@@ -694,11 +777,11 @@ namespace
             std::ostream& out,
             Compression compression,
             TexConversionFlags extraTextureFlags,
-            uint32_t stagingBufferSizeBytes,
+            uint32_t maxRequestSize,
             glTF::Asset const& asset,
             Renderer::ModelData const& modelData)
         {
-            Exporter exporter(out, compression, extraTextureFlags, stagingBufferSizeBytes, asset, modelData);
+            Exporter exporter(out, compression, extraTextureFlags, maxRequestSize, asset, modelData);
             exporter.Export();
         }
     };
@@ -706,8 +789,8 @@ namespace
 
 static void ShowUsage(char const* exeName)
 {
-    std::cout << "Usage: " << exeName << " [-gdeflate|-zlib] [-stagingbuffersize=X] [-bc] source.gltf dest.marc\n";
-    std::cout << "\n\nStaging buffer size is in MiB.  Default is 256 MiB.\n";
+    std::cout << "Usage: " << exeName << " [-gdeflate|-zlib|-zstd] [-maxrequestsize=X] [-bc] source.gltf dest.marc\n";
+    std::cout << "\n\nMax request size is in KiB, from 1 to 4193280. Default is 262144 (256 MiB).\n";
 }
 
 int main(int argc, char** argv)
@@ -716,34 +799,51 @@ int main(int argc, char** argv)
 
     bool useGDeflate = false;
     bool useZlib = false;
+    bool useZstd = false;
     bool useBC = false;
-    uint32_t stagingBufferSizeMiB = 256;
+    uint32_t maxRequestSizeKiB = 256 * 1024; // 256 MiB, BulkLoadDemo's staging buffer size
     char const* sourceFilename = nullptr;
     char const* destFilename = nullptr;
 
     for (int i = 1; i < argc; ++i)
     {
         char const* arg = argv[i];
-        std::regex stagingBufferRegex{"-stagingbuffersize=([0-9]+)", std::regex_constants::icase};
+        std::regex maxRequestSizeRegex{"-maxrequestsize=([0-9]+)", std::regex_constants::icase};
         std::cmatch match;
 
         if (_strcmpi(arg, "-gdeflate") == 0)
             useGDeflate = true;
         else if (_strcmpi(arg, "-zlib") == 0)
             useZlib = true;
+        else if (_strcmpi(arg, "-zstd") == 0)
+            useZstd = true;
         else if (_strcmpi(arg, "-bc") == 0)
             useBC = true;
-        else if (std::regex_match(arg, match, stagingBufferRegex))
-            stagingBufferSizeMiB = atoi(match[1].first);
+        else if (std::regex_match(arg, match, maxRequestSizeRegex))
+            maxRequestSizeKiB = atoi(match[1].first);
+        else if (arg[0] == '-')
+        {
+            std::cout << "Unknown option: " << arg << std::endl;
+            ShowUsage(argv[0]);
+            return -1;
+        }
         else if (!sourceFilename)
             sourceFilename = arg;
         else if (!destFilename)
             destFilename = arg;
     }
 
-    if (useZlib && useGDeflate)
+    if (useGDeflate + useZlib + useZstd > 1)
     {
-        std::cout << "Only one of -zlib or -gdeflate may be specified at a time." << std::endl;
+        std::cout << "Only one of -gdeflate, -zlib or -zstd may be specified at a time." << std::endl;
+        ShowUsage(argv[0]);
+        return -1;
+    }
+
+    // 0 would never finish splitting. The upper limit, 4095 MiB, keeps the
+    // size in bytes within 32 bits.
+    if (maxRequestSizeKiB < 1 || maxRequestSizeKiB > 4095 * 1024)
+    {
         ShowUsage(argv[0]);
         return -1;
     }
@@ -753,6 +853,8 @@ int main(int argc, char** argv)
         compression = marc::Compression::GDeflate;
     else if (useZlib)
         compression = marc::Compression::Zlib;
+    else if (useZstd)
+        compression = marc::Compression::Zstd;
 
     if (!(sourceFilename && destFilename))
     {
@@ -775,12 +877,13 @@ int main(int argc, char** argv)
         return -1;
     }
 
-    if (useGDeflate)
+    if (useGDeflate || useZstd)
     {
-        // Get the buffer compression interface for DSTORAGE_COMPRESSION_FORMAT_GDEFLATE
+        // Get the buffer compression interface for DSTORAGE_COMPRESSION_FORMAT_GDEFLATE or
+        // DSTORAGE_COMPRESSION_FORMAT_ZSTD
         constexpr uint32_t NumCompressionThreads = 6;
         ASSERT_SUCCEEDED(DStorageCreateCompressionCodec(
-            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
+            useZstd ? DSTORAGE_COMPRESSION_FORMAT_ZSTD : DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
             NumCompressionThreads,
             IID_PPV_ARGS(&g_bufferCompression)));
     }
@@ -798,7 +901,9 @@ int main(int argc, char** argv)
 
     std::ofstream outStream(destPath, std::ios::out | std::ios::trunc | std::ios::binary);
 
-    Exporter::Export(outStream, compression, extraTextureFlags, stagingBufferSizeMiB * 1024 * 1024, asset, modelData);
+    uint32_t maxRequestSize = maxRequestSizeKiB * 1024;
+
+    Exporter::Export(outStream, compression, extraTextureFlags, maxRequestSize, asset, modelData);
 
     outStream.close();
 

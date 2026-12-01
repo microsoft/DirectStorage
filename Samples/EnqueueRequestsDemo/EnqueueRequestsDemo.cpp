@@ -188,12 +188,14 @@ void EnqueueRequestsDemo::LoadPipeline()
         ThrowIfFailed(DStorageGetFactory(IID_PPV_ARGS(&m_dsFactory)));
 
         // Create DirectStorage queue.
-        DSTORAGE_QUEUE_DESC dsQueueDesc = {};
+        DSTORAGE_QUEUE_DESC1 dsQueueDesc = {};
         dsQueueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_MEMORY;
         dsQueueDesc.Device = m_device.Get();
         dsQueueDesc.Priority = DSTORAGE_PRIORITY_NORMAL;
         dsQueueDesc.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
-        ThrowIfFailed(m_dsFactory->CreateQueue(&dsQueueDesc, IID_PPV_ARGS(&m_dsQueue)));
+        dsQueueDesc.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+        dsQueueDesc.UsesGaclShuffleTransform = FALSE;
+        ThrowIfFailed(m_dsFactory->CreateQueue1(&dsQueueDesc, IID_PPV_ARGS(&m_dsQueue)));
 
         // Create a D3D12 fence that synchronizes the UpdateTileMappings call with the DirectStorage EnqueueRequests
         // call.

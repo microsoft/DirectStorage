@@ -44,16 +44,42 @@ MarcFileManager::MarcFileManager()
     m_texturesHeap =
         std::make_unique<MultiHeap>(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, totalTexturesMemorySize);
 
-    UINT64 totalBuffersMemorySize = (maxAllocationSize / 4); // 1/4 of gpu budget for buffers
-    Utility::Printf("Using %f GiB of heap(s) for buffers\n", totalBuffersMemorySize / 1024.0 / 1024.0 / 1024.0);
-
-    m_buffersHeap = std::make_unique<MultiHeap>(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, totalBuffersMemorySize);
+    // The buffers heap is created later, in CreateBuffersHeap.
+    m_maxBuffersHeapSize = (maxAllocationSize / 4); // 1/4 of gpu budget for buffers
 
     m_state = State::LoadingMetadata;
 }
 
+void MarcFileManager::CreateBuffersHeap()
+{
+    // The buffers heap is created after every file's metadata has loaded,
+    // because its size comes from the files. It's sized for every file's
+    // buffers, each on a 64 KiB boundary, and capped at the buffers' share
+    // of the budget.
+    UINT64 buffersHeapSize = 0;
+    for (auto& file : m_files)
+    {
+        if (file.MarcFile)
+            buffersHeapSize += Math::AlignUp(
+                file.MarcFile->GetRequiredDataSize().BuffersByteCount, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT);
+    }
+
+    buffersHeapSize = std::min<UINT64>(buffersHeapSize, m_maxBuffersHeapSize);
+
+    Utility::Printf("Using %f GiB of heap(s) for buffers\n", buffersHeapSize / 1024.0 / 1024.0 / 1024.0);
+
+    m_buffersHeap = std::make_unique<MultiHeap>(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, buffersHeapSize);
+}
+
 MarcFileManager::~MarcFileManager()
 {
+    // Closing the window can interrupt a load, and DirectStorage keeps writing
+    // into the files' memory until their requests finish. Stop the callbacks
+    // first, so none can enqueue another read, then wait for the queues.
+    for (auto& file : m_files)
+        file.MarcFile->StopCallbacks();
+
+    WaitForDStorageQueues();
 }
 
 MarcFileManager::FileId MarcFileManager::Add(std::wstring const& filename)
@@ -87,12 +113,13 @@ void MarcFileManager::SetNextSet(std::vector<FileId> const& ids)
     m_currentSetSize = MarcFile::DataSize{};
     m_numLoadedModels = 0;
     m_startLoadTime = std::chrono::high_resolution_clock::now();
+    ResetRequestCount();
 
     for (auto id : ids)
     {
         auto size = TryStartLoad(m_files[id]);
 
-        if ((size.TexturesByteCount + m_currentSetSize.BuffersByteCount) > 0)
+        if ((size.TexturesByteCount + size.BuffersByteCount) > 0)
             m_numLoadedModels++;
 
         m_currentSetSize.CpuByteCount += size.CpuByteCount;
@@ -101,8 +128,11 @@ void MarcFileManager::SetNextSet(std::vector<FileId> const& ids)
         m_currentSetSize.NumTextureHandles += size.NumTextureHandles;
         m_currentSetSize.GDeflateByteCount += size.GDeflateByteCount;
         m_currentSetSize.ZLibByteCount += size.ZLibByteCount;
+        m_currentSetSize.ZstdByteCount += size.ZstdByteCount;
         m_currentSetSize.UncompressedByteCount += size.UncompressedByteCount;
     }
+
+    m_numRequests = GetRequestCount();
 
     m_loadComplete.SetThreadpoolWait();
     g_dsGpuQueue->EnqueueSetEvent(m_loadComplete);
@@ -145,6 +175,7 @@ void MarcFileManager::Update()
     case State::LoadingMetadata:
         if (allMetadataReady)
         {
+            CreateBuffersHeap();
             AllocateDescriptors();
             m_state = State::ReadyToLoad;
         }
@@ -157,6 +188,21 @@ void MarcFileManager::Update()
     case State::Loading:
         if (allLoaded)
         {
+            ++m_loadNumber;
+
+            // Requests are counted when they are enqueued, but whether one
+            // failed is only known once the load has finished.
+            HRESULT firstFailure = S_OK;
+            m_numFailedRequests = RetrieveFailedRequestCount(&firstFailure);
+            if (m_numFailedRequests > 0)
+            {
+                printf(
+                    "Load %u: %u DirectStorage requests failed, first failure 0x%08X\n",
+                    m_loadNumber,
+                    m_numFailedRequests,
+                    static_cast<uint32_t>(firstFailure));
+            }
+
             m_state = State::Loaded;
         }
         break;
@@ -256,7 +302,8 @@ bool MarcFileManager::SetIsLoaded() const
 
 MarcFileManager::LoadedDataSize MarcFileManager::GetCurrentSetSize() const
 {
-    LoadedDataSize s = {m_currentSetSize, m_numLoadedModels};
+    LoadedDataSize s =
+        {m_currentSetSize, m_numLoadedModels, m_numRequests, m_numFailedRequests, GetLargestRequestSize()};
     return s;
 }
 

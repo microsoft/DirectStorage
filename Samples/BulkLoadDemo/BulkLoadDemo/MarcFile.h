@@ -22,6 +22,9 @@
 
 using Microsoft::WRL::ComPtr;
 
+// Converts an archive's compression format to DirectStorage's.
+DSTORAGE_COMPRESSION_FORMAT ToCompressionFormat(marc::Compression compression);
+
 class MarcFile
 {
     mutable std::mutex m_mutex;
@@ -88,6 +91,9 @@ public:
     // that the GPU isn't using it
     void UnloadContent();
 
+    // Stops this file's callbacks, so they can't enqueue more requests.
+    void StopCallbacks();
+
     enum class State
     {
         Initializing,
@@ -111,6 +117,7 @@ public:
         uint32_t NumTextureHandles;
         size_t GDeflateByteCount;
         size_t ZLibByteCount;
+        size_t ZstdByteCount;
         size_t UncompressedByteCount;
     };
 
@@ -153,7 +160,10 @@ private:
     template<typename T>
     MemoryRegion<T> EnqueueReadMemoryRegion(marc::Region<T> const& region);
 
-    ComPtr<ID3D12Resource> EnqueueReadBufferRegion(ID3D12Heap* heap, uint64_t offset, marc::GpuRegion const& region);
+    ComPtr<ID3D12Resource> EnqueueReadBufferRegion(
+        ID3D12Heap* heap,
+        uint64_t offset,
+        marc::ChunkedRegion const& region);
 
     ComPtr<ID3D12Resource> EnqueueReadTexture(
         ID3D12Heap* heap,

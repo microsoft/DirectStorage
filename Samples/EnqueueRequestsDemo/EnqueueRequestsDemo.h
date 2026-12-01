@@ -91,7 +91,7 @@ private:
     bool m_activeMipChanged;
 
     // DirectStorage objects.
-    ComPtr<IDStorageFactory> m_dsFactory;
+    ComPtr<IDStorageFactory1> m_dsFactory;
     ComPtr<IDStorageQueue3> m_dsQueue;
     ComPtr<ID3D12Fence> m_dsUTMCompletedFence;
     ComPtr<ID3D12Fence> m_dsRequestsCompletedFence;
