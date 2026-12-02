@@ -427,7 +427,7 @@ static const uint64_t kzstdgpu_MaxScratchHeapByteCount = 4ull * 1024ull * 1024ul
  *  rejected request. The caller's `kzstdgpu_MaxScratchHeapByteCount` check then reports it as an
  *  unsatisfiable requirement.
  */
-static uint32_t zstdgpu_DecompressedSizeToArenaByteCount(uint32_t size)
+static inline uint32_t zstdgpu_DecompressedSizeToArenaByteCount(uint32_t size)
 {
     const uint64_t recordBytes = (uint64_t)kzstdgpu_SeqRecordDwordCount * (uint64_t)sizeof(uint32_t);
 
@@ -1843,7 +1843,7 @@ static uint32_t zstdgpu_FseProbOffset(uint32_t fseIndex, uint32_t cmpBlockCount)
 }
 
 // The symbol capacity of a table's probabilities, i.e. its stride.
-static uint32_t zstdgpu_FseProbStride(uint32_t fseIndex, uint32_t cmpBlockCount)
+static inline uint32_t zstdgpu_FseProbStride(uint32_t fseIndex, uint32_t cmpBlockCount)
 {
     const uint32_t j = fseIndex - kzstdgpu_FseRleTableCount;
     return j < cmpBlockCount               ? kzstdgpu_FseProbStride_HufW

@@ -1412,6 +1412,19 @@ static const wchar_t *zstdgpu_Demo_FrameStatusName(uint32_t status)
     }
 }
 
+// A rejected Setup* call would leave the request configured for an earlier batch; stop instead of decoding with it.
+#define ZSTDGPU_DEMO_SETUP(fn, ...)                                                                     \
+    do                                                                                                  \
+    {                                                                                                   \
+        const ZSTDGPU_ENUM(Status) demoSetupStatus = fn(__VA_ARGS__);                                   \
+        if (ZSTDGPU_ENUM_CONST(StatusSuccess) != demoSetupStatus)                                       \
+        {                                                                                               \
+            debugPrint(L"[ERROR] %S failed (status %u).\n", #fn, (uint32_t)demoSetupStatus);           \
+            ctx->retv = 1;                                                                              \
+            return 0;                                                                                   \
+        }                                                                                               \
+    } while (0)
+
 static int demoRun(void *demoCtx)
 {
     DemoCtx *ctx = (DemoCtx *)demoCtx;
@@ -2086,15 +2099,15 @@ static int demoRun(void *demoCtx)
         d3d12aid_MappedBuffer_Append(&zstdCompressedFramesRefs, 0, (void *)zstdInFrameRefs, zstdFramesRefsSizeInBytes);
         d3d12aid_MappedBuffer_Append(&zstdUnCompressedFramesRefs, 0, (void *)zstdOutFrameRefs, zstdFramesRefsSizeInBytes);
 
-        zstdgpu_SetupInputsAsFramesInGpuMemory(&stageCount, perRequestContext, zstdCompressedFramesMemory.bufGpu, zstdCompressedFramesMemorySizeInBytes, zstdCompressedFramesRefs.bufGpu, fbInfo.frameCount);
+        ZSTDGPU_DEMO_SETUP(zstdgpu_SetupInputsAsFramesInGpuMemory, &stageCount, perRequestContext, zstdCompressedFramesMemory.bufGpu, zstdCompressedFramesMemorySizeInBytes, zstdCompressedFramesRefs.bufGpu, fbInfo.frameCount);
 
         if (ssm)
         {
-            zstdgpu_SetupAllStageSubmission(perRequestContext);
+            ZSTDGPU_DEMO_SETUP(zstdgpu_SetupAllStageSubmission, perRequestContext);
         }
         if (forceEstBlk)
         {
-            zstdgpu_SetupAllowEstimatedBlockCounts(perRequestContext);
+            ZSTDGPU_DEMO_SETUP(zstdgpu_SetupAllowEstimatedBlockCounts, perRequestContext);
         }
         if (blkCnt)
         {
@@ -2104,15 +2117,15 @@ static int demoRun(void *demoCtx)
             uint32_t rleBlockCount = fbInfo.rleBlockCount;
             uint32_t cmpBlockCount = fbInfo.cmpBlockCount;
             if (rawBlockCount + rleBlockCount + cmpBlockCount == 0) rawBlockCount = 1;
-            zstdgpu_SetupFrameInfoConstants(perRequestContext, rawBlockCount, rleBlockCount, cmpBlockCount);
+            ZSTDGPU_DEMO_SETUP(zstdgpu_SetupFrameInfoConstants, perRequestContext, rawBlockCount, rleBlockCount, cmpBlockCount);
             if (seqCnt)
             {
                 zstdgpu_CountLiteralAndSequenceInfo blkInfo;
                 zstdgpu_CountCompressedLiteralsAndSequences(&blkInfo, zstdInFrameRefs, fbInfo.frameCount, zstdData, zstdCompressedFramesMemorySizeInBytes);
-                zstdgpu_SetupBlockInfoConstants(perRequestContext, blkInfo.decodedLiteralsByteCount, blkInfo.sequenceCount);
+                ZSTDGPU_DEMO_SETUP(zstdgpu_SetupBlockInfoConstants, perRequestContext, blkInfo.decodedLiteralsByteCount, blkInfo.sequenceCount);
             }
         }
-        zstdgpu_SetupOutputs(perRequestContext, zstdUnCompressedFramesMemory.bufGpu, zstdUnCompressedFramesMemorySizeInBytes, zstdUnCompressedFramesRefs.bufGpu, fbInfo.frameCount, zstdFrameStatus.bufGpu);
+        ZSTDGPU_DEMO_SETUP(zstdgpu_SetupOutputs, perRequestContext, zstdUnCompressedFramesMemory.bufGpu, zstdUnCompressedFramesMemorySizeInBytes, zstdUnCompressedFramesRefs.bufGpu, fbInfo.frameCount, zstdFrameStatus.bufGpu);
     }
     else
     {
@@ -2368,19 +2381,19 @@ static int demoRun(void *demoCtx)
             {
             defaultUploadCallbackUserData[0] = (void *)stagedPtr;
             defaultUploadCallbackUserData[1] = (void *)(batchInRefs + reqLo);
-            zstdgpu_SetupInputsAsFramesInCpuMemory(&stageCount, perRequestContext, reqCount, batchSpanAl, zstdgpu_DefaultUploadCallback, defaultUploadCallbackUserData);
+            ZSTDGPU_DEMO_SETUP(zstdgpu_SetupInputsAsFramesInCpuMemory, &stageCount, perRequestContext, reqCount, batchSpanAl, zstdgpu_DefaultUploadCallback, defaultUploadCallbackUserData);
             if (ssm)
             {
-                zstdgpu_SetupAllStageSubmission(perRequestContext);
+                ZSTDGPU_DEMO_SETUP(zstdgpu_SetupAllStageSubmission, perRequestContext);
             }
             if (partial)
             {
                 const uint32_t slots = (0 != outSlots) ? outSlots : zstdgpu_PartialDecodeBlockSlotCount(reqBudget, reqCount);
-                zstdgpu_SetupPartialDecode(perRequestContext, zstdResumeRecord.bufGpu, reqResume, reqLimit, reqBudget, slots);
+                ZSTDGPU_DEMO_SETUP(zstdgpu_SetupPartialDecode, perRequestContext, zstdResumeRecord.bufGpu, reqResume, reqLimit, reqBudget, slots);
             }
             if (forceEstBlk)
             {
-                zstdgpu_SetupAllowEstimatedBlockCounts(perRequestContext);
+                ZSTDGPU_DEMO_SETUP(zstdgpu_SetupAllowEstimatedBlockCounts, perRequestContext);
             }
             if (blkCnt && !partial)
             {
@@ -2394,15 +2407,15 @@ static int demoRun(void *demoCtx)
                 uint32_t rleBlockCount = fbInfo.rleBlockCount;
                 uint32_t cmpBlockCount = fbInfo.cmpBlockCount;
                 if (rawBlockCount + rleBlockCount + cmpBlockCount == 0) rawBlockCount = 1;
-                zstdgpu_SetupFrameInfoConstants(perRequestContext, rawBlockCount, rleBlockCount, cmpBlockCount);
+                ZSTDGPU_DEMO_SETUP(zstdgpu_SetupFrameInfoConstants, perRequestContext, rawBlockCount, rleBlockCount, cmpBlockCount);
                 if (seqCnt)
                 {
                     zstdgpu_CountLiteralAndSequenceInfo blkInfo;
                     zstdgpu_CountCompressedLiteralsAndSequences(&blkInfo, batchInRefs, fbInfo.frameCount, stagedPtr, batchSpanAl);
-                    zstdgpu_SetupBlockInfoConstants(perRequestContext, blkInfo.decodedLiteralsByteCount, blkInfo.sequenceCount);
+                    ZSTDGPU_DEMO_SETUP(zstdgpu_SetupBlockInfoConstants, perRequestContext, blkInfo.decodedLiteralsByteCount, blkInfo.sequenceCount);
                 }
             }
-            zstdgpu_SetupOutputs(perRequestContext, zstdUnCompressedFramesMemory.bufGpu, zstdUnCompressedFramesMemorySizeInBytes, zstdUnCompressedFramesRefs.bufGpu, reqCount, zstdFrameStatus.bufGpu);
+            ZSTDGPU_DEMO_SETUP(zstdgpu_SetupOutputs, perRequestContext, zstdUnCompressedFramesMemory.bufGpu, zstdUnCompressedFramesMemorySizeInBytes, zstdUnCompressedFramesRefs.bufGpu, reqCount, zstdFrameStatus.bufGpu);
             }
 
             perBatchFrames[b] = fbInfo.frameCount;

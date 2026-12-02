@@ -2627,8 +2627,15 @@ ZSTDGPU_ENUM(Status) zstdgpu_SubmitAllStagesWithExternalMemory(uint64_t *outBatc
     zstdgpu_PerRequestContextImpl *req = &inSession->req;
 
     uint32_t stageCount = 0;
-    zstdgpu_SetupInputsAsFramesInGpuMemory(&stageCount, req, inFramesMemory, inFramesMemorySizeInBytes, inFrames, frameCount);
-    zstdgpu_SetupOutputs(req, outFramesMemory, outFramesMemorySizeInBytes, outFrames, frameCount, frameStatus);
+    ZSTDGPU_ENUM(Status) setupStatus = zstdgpu_SetupInputsAsFramesInGpuMemory(&stageCount, req, inFramesMemory, inFramesMemorySizeInBytes, inFrames, frameCount);
+    if (ZSTDGPU_ENUM_CONST(StatusSuccess) == setupStatus)
+    {
+        setupStatus = zstdgpu_SetupOutputs(req, outFramesMemory, outFramesMemorySizeInBytes, outFrames, frameCount, frameStatus);
+    }
+    if (ZSTDGPU_ENUM_CONST(StatusSuccess) != setupStatus)
+    {
+        return setupStatus;
+    }
     zstdgpu_ResourceDataGpu_ReInitInputExternal(&req->resData, inFramesMemory, inFrames);
     zstdgpu_ResourceDataGpu_ReInitOutputsExternal(&req->resData, outFramesMemory, outFrames);
     zstdgpu_ResourceDataGpu_ReInitFrameStatusExternal(&req->resData, frameStatus);
