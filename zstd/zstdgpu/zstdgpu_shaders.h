@@ -4821,32 +4821,57 @@ static void zstdgpu_ExecuteSequences_Lit(ZSTDGPU_PARAM_INOUT(zstdgpu_ExecuteSequ
     ZSTDGPU_BRANCH if (seqIdx < seqEnd)
     {
         // NOTE(pamartis): these are still uniform variables HLSL has no way of enforcing....
-        zstdgpu_Sequence seq = zstdgpu_LoadSequence(srt, seqIdx);
+        // One wave runs a frame's sequences serially, so per-sequence uniform loads would expose their latency on every
+        // cache line. Instead each lane loads one record of a wave-wide batch (one coalesced load), the loop broadcasts them,
+        // and the next batch is loaded while the current one executes. Clamped indices keep loads in range without branches.
+        const uint32_t laneCnt = WaveGetLaneCount();
+        const uint32_t laneIdx = WaveGetLaneIndex();
+        const uint32_t lastSeqIdx = seqEnd - 1u;
 
-        // NOTE: Process 2 sequences at a time to optimize execution.  Execution is not VGPR limited.
-        // Sequence k's match copy and k+1's literal copy are independent: different source buffers, non-overlapping destinations.
-        ZSTDGPU_LOOP for (; seqIdx + 1u < seqEnd; seqIdx += 2u)
+        uint32_t d0 = srt.inDecompressedLiterals_Seqs[zstdgpu_SeqRecordDword0(srt.ArenaTopDwords, zstdgpu_MinU32(seqIdx + laneIdx, lastSeqIdx))];
+        uint32_t d1 = srt.inDecompressedLiterals_Seqs[zstdgpu_SeqRecordDword1(srt.ArenaTopDwords, zstdgpu_MinU32(seqIdx + laneIdx, lastSeqIdx))];
+
+        ZSTDGPU_LOOP for (; seqIdx < seqEnd; seqIdx += laneCnt)
         {
-            const uint32_t nextSeqIdx = seqIdx + 1u;
-            zstdgpu_Sequence seq1 = zstdgpu_LoadSequence(srt, nextSeqIdx);
+            const uint32_t nextIdx = zstdgpu_MinU32(seqIdx + laneCnt + laneIdx, lastSeqIdx);
+            const uint32_t n0 = srt.inDecompressedLiterals_Seqs[zstdgpu_SeqRecordDword0(srt.ArenaTopDwords, nextIdx)];
+            const uint32_t n1 = srt.inDecompressedLiterals_Seqs[zstdgpu_SeqRecordDword1(srt.ArenaTopDwords, nextIdx)];
 
-            // Prefetch the sequence after the pair so its metadata load hides behind the four copies below.
-            const uint32_t prefetchSeqIdx = seqIdx + 2u;
-            zstdgpu_Sequence seqNext = seq1;
-            ZSTDGPU_BRANCH if (prefetchSeqIdx < seqEnd)
+            const uint32_t batchCnt = zstdgpu_MinU32(seqEnd - seqIdx, laneCnt);
+            uint32_t k = 0;
+
+            // NOTE: Process 2 sequences at a time to optimize execution.  Execution is not VGPR limited.
+            // Sequence k's match copy and k+1's literal copy are independent: different source buffers, non-overlapping destinations.
+            ZSTDGPU_LOOP for (; k + 1u < batchCnt; k += 2u)
             {
-                seqNext = zstdgpu_LoadSequence(srt, prefetchSeqIdx);
+                const uint32_t a0 = WaveReadLaneAt(d0, k);
+                const uint32_t a1 = WaveReadLaneAt(d1, k);
+                const uint32_t b0 = WaveReadLaneAt(d0, k + 1u);
+                const uint32_t b1 = WaveReadLaneAt(d1, k + 1u);
+                zstdgpu_Sequence seq0, seq1;
+                seq0.llen = zstdgpu_SeqUnpackLLen(a0);
+                seq0.mlen = zstdgpu_SeqUnpackMLen(a0, a1);
+                seq0.offs = zstdgpu_SeqUnpackOffs(a1);
+                seq1.llen = zstdgpu_SeqUnpackLLen(b0);
+                seq1.mlen = zstdgpu_SeqUnpackMLen(b0, b1);
+                seq1.offs = zstdgpu_SeqUnpackOffs(b1);
+                zstdgpu_ExecuteSequencePair_FusedCopy(srt.inoutUnCompressedFramesData, dstOfs, litBuf, litOfs, seq0, seq1, dstEnd);
             }
 
-            zstdgpu_ExecuteSequencePair_FusedCopy(srt.inoutUnCompressedFramesData, dstOfs, litBuf, litOfs, seq, seq1, dstEnd);
+            // Tail: only the final batch can hold an odd count, since the wave width is even.
+            ZSTDGPU_BRANCH if (k < batchCnt)
+            {
+                const uint32_t a0 = WaveReadLaneAt(d0, k);
+                const uint32_t a1 = WaveReadLaneAt(d1, k);
+                zstdgpu_Sequence seq;
+                seq.llen = zstdgpu_SeqUnpackLLen(a0);
+                seq.mlen = zstdgpu_SeqUnpackMLen(a0, a1);
+                seq.offs = zstdgpu_SeqUnpackOffs(a1);
+                zstdgpu_ExecuteSequence_FusedCopy(srt.inoutUnCompressedFramesData, dstOfs, litBuf, litOfs, seq, dstEnd);
+            }
 
-            seq = seqNext;
-        }
-
-        // Tail: handle the final sequence when the sequence count in this frame is odd.
-        ZSTDGPU_BRANCH if (seqIdx < seqEnd)
-        {
-            zstdgpu_ExecuteSequence_FusedCopy(srt.inoutUnCompressedFramesData, dstOfs, litBuf, litOfs, seq, dstEnd);
+            d0 = n0;
+            d1 = n1;
         }
     }
 
