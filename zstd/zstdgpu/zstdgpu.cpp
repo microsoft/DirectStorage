@@ -904,15 +904,15 @@ struct zstdgpu_PerRequestContextImpl
     uint32_t                setupFlags;
 };
 
-// A partial decode's block slots are an over-provisioned allowance; sizing FSE tables for each would cost 5 KB per
-// slot. The arena kernel waits for a free arena slot, so a smaller arena only throttles concurrency: a quarter of the
-// block slots covers the blocks real content puts in a request.
+// A partial decode or session sizes its per-block buffers from its block slots. While the slots fit in the arena
+// capacity, full FSE tables for every slot plus the default set take no more scratch than an arena of that capacity,
+// and the default kernel does not wait for free arena slots, so those requests keep full tables, like a batch whose
+// compressed blocks fit (the capacity is a multiple of the stream alignment, so both checks agree).
 static uint32_t zstdgpu_PartialFseArenaStreamCapacity(uint32_t capacity, uint32_t blockSlots)
 {
     if (0 == capacity)
         return 0;
-    const uint32_t quarter = zstdgpu_AlignUp(zstdgpu_MaxU32(blockSlots / 4u, 1u), kzstdgpu_FseArena_StreamAlign);
-    return zstdgpu_MinU32(capacity, quarter);
+    return blockSlots <= capacity ? 0u : capacity;
 }
 
 // The FSE arena capacity the current batch is sized with, or 0 when it keeps every compressed block's FSE tables.
