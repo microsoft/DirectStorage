@@ -3448,10 +3448,19 @@ void zstdgpu_SubmitStage0(zstdgpu_PerRequestContext req, ID3D12GraphicsCommandLi
          *  from the block slots those frames left, so it cannot run concurrently with them.
          */
         PIXBeginEvent(cmdList, PIX_COLOR_DEFAULT, L"[Parse Frames :: Plan Last Frame]");
-        D3D12_RESOURCE_BARRIER barriers[3];
+        D3D12_RESOURCE_BARRIER barriers[6];
+        // last written/atomically updated by [Parse Frames :: Count Blocks]
+        // next read and atomically updated by [Parse Frames :: Plan Last Frame]
         setResourceUavSync(barriers, 0, req->resData.gpuOnly.Counters);
+        // last read by [Parse Frames :: Count Blocks] (the resume record)
+        // next written by [Parse Frames :: Plan Last Frame] (the chosen window)
         setResourceUavSync(barriers, 1, req->resData.gpuOnly.PartialDecodeState);
+        // last written by [Parse Frames :: Count Blocks], which stores 0 for the last frame
+        // next written by [Parse Frames :: Plan Last Frame], which stores the last frame's counts
         setResourceUavSync(barriers, 2, req->resData.gpuOnly.PerFrameBlockCountAll);
+        setResourceUavSync(barriers, 3, req->resData.gpuOnly.PerFrameBlockCountRAW);
+        setResourceUavSync(barriers, 4, req->resData.gpuOnly.PerFrameBlockCountRLE);
+        setResourceUavSync(barriers, 5, req->resData.gpuOnly.PerFrameBlockCountCMP);
         cmdList->ResourceBarrier(_countof(barriers), barriers);
 
         zstdgpu_Bind_ParseFrames_Stage0(cmdList, req->srts, req->resData.gpuOnly, req->zstdFrameCount, req->resInfo.CompressedData_ByteSize, /* countBlocksOnly */ 1u,

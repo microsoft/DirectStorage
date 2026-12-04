@@ -426,6 +426,9 @@ static inline uint32_t zstdgpu_FrameStatusFromHeader(uint32_t statusFlag, uint64
     return kzstdgpu_FrameStatus_Success;
 }
 
+// zstd's Block_Maximum_Size: no block decompresses to more than min(Window_Size, 128 KiB).
+static const uint32_t kzstdgpu_MaxBlockDecompressedByteCount = 128u * 1024u;
+
 /**
  *  A lower bound on a compressed block's decompressed size, read from its headers alone: the literals
  *  section's regenerated size plus 3 bytes for every sequence (a match is never shorter than 3). Decoding
@@ -537,6 +540,7 @@ static inline uint32_t zstdgpu_ShaderEntry_ParseFrame(ZSTDGPU_PARAM_INOUT(zstdgp
                                                   uint32_t capRaw,
                                                   uint32_t capRle,
                                                   uint32_t capCmp,
+                                                  uint32_t windowByteCap,
                                                   ZSTDGPU_PARAM_INOUT(uint32_t) outWindowCount,
                                                   ZSTDGPU_PARAM_INOUT(uint32_t) outEntropyOnlyCount,
                                                   ZSTDGPU_PARAM_INOUT(uint32_t) outWindowReachesEnd)
@@ -582,6 +586,7 @@ static inline uint32_t zstdgpu_ShaderEntry_ParseFrame(ZSTDGPU_PARAM_INOUT(zstdgp
     uint32_t blockOrdinal = 0;
     uint32_t windowClosed = 0;
     uint32_t lowerBoundTaken = 0;
+    uint32_t upperBoundTaken = 0;
     uint32_t takenRaw = 0;
     uint32_t takenRle = 0;
     uint32_t takenCmp = 0;
@@ -640,13 +645,21 @@ static inline uint32_t zstdgpu_ShaderEntry_ParseFrame(ZSTDGPU_PARAM_INOUT(zstdgp
          *  A partial decode's last frame passes `needBytes`: the window then closes at the first
          *  block once the blocks taken are guaranteed (by `zstdgpu_CompressedBlockLowerBound`) to
          *  reach that many output bytes, or once a block type's slot cap is reached.
+         *
+         *  The lower bound can be far below a compressed block's real size (a block that is one long
+         *  match counts as 3 bytes), so the blocks taken can produce many times `needBytes`. Their
+         *  real output is bounded instead by `windowByteCap`: a block is taken only if the window's
+         *  largest possible output -- `kzstdgpu_MaxBlockDecompressedByteCount` per compressed block,
+         *  the exact size of any other -- stays within it.
          */
         const uint32_t skipFrame      = (kzstdgpu_BlockWindowSkipFrame == blockStart) ? 1u : 0u;
         const uint32_t atOrAfterStart = (blockOrdinal >= blockStart) ? 1u : 0u;
         uint32_t inWindow             = (0 == skipFrame && 0 == windowClosed && 0 != zstdgpu_BlockWindowContains(blockOrdinal, blockStart, blockLimit)) ? 1u : 0u;
         if (0 != inWindow)
         {
-            const uint32_t capHit = (isRaw && takenRaw >= capRaw) || (isRle && takenRle >= capRle) || (isCmp && takenCmp >= capCmp);
+            const uint32_t upperBound = isCmp ? kzstdgpu_MaxBlockDecompressedByteCount : blockSize;
+            const uint32_t byteCapHit = (~0u != windowByteCap && upperBound > windowByteCap - upperBoundTaken) ? 1u : 0u;
+            const uint32_t capHit = (isRaw && takenRaw >= capRaw) || (isRle && takenRle >= capRle) || (isCmp && takenCmp >= capCmp) || 0 != byteCapHit;
             if ((~0u != needBytes && lowerBoundTaken >= needBytes) || 0 != capHit)
             {
                 windowClosed = 1u;
@@ -669,6 +682,11 @@ static inline uint32_t zstdgpu_ShaderEntry_ParseFrame(ZSTDGPU_PARAM_INOUT(zstdgp
             {
                 const uint32_t lowerBound = isCmp ? zstdgpu_CompressedBlockLowerBound(bits.buffer, blockOffs, blockSize, bits.bytesz) : blockSize;
                 lowerBoundTaken = (lowerBound > ~0u - lowerBoundTaken) ? ~0u : lowerBoundTaken + lowerBound;
+            }
+            ZSTDGPU_BRANCH if (~0u != windowByteCap)
+            {
+                // A block is taken only if this stays within `windowByteCap`, so the sum cannot wrap.
+                upperBoundTaken += isCmp ? kzstdgpu_MaxBlockDecompressedByteCount : blockSize;
             }
         }
         if (0 != entropyOnly)
@@ -815,6 +833,7 @@ static inline void zstdgpu_ShaderEntry_ParseFrames(ZSTDGPU_PARAM_INOUT(zstdgpu_P
             }
 
             uint32_t needBytes = ~0u;
+            uint32_t windowByteCap = ~0u;
             uint32_t capRaw = ~0u, capRle = ~0u, capCmp = ~0u;
             if (0 != isLastPartial)
             {
@@ -827,6 +846,18 @@ static inline void zstdgpu_ShaderEntry_ParseFrames(ZSTDGPU_PARAM_INOUT(zstdgpu_P
                     capRaw = srt.blockSlotCap > usedRaw ? srt.blockSlotCap - usedRaw : 0u;
                     capRle = srt.blockSlotCap > usedRle ? srt.blockSlotCap - usedRle : 0u;
                     capCmp = srt.blockSlotCap > usedCmp ? srt.blockSlotCap - usedCmp : 0u;
+
+                    /*
+                     *  Block output offsets are 30-bit prefix sums, so the request's real output must stay within
+                     *  `kzstdgpu_MaxRequestUncompressedByteSize`. The count pass accepted every other frame's exact
+                     *  output plus this frame's planned part P = min(needBytes, rest of frame). The window may
+                     *  produce up to the limit's remaining room plus `needBytes`: when P == needBytes the request
+                     *  then ends at the limit at most, and otherwise the window cannot go past the frame's end, P.
+                     */
+                    const uint32_t accepted = srt.inoutCounters[0].Frames_AcceptedUncompressedByteSize;
+                    const uint32_t room = (0 == srt.inoutCounters[0].Frames_RequestTooLarge && accepted < kzstdgpu_MaxRequestUncompressedByteSize)
+                                        ? kzstdgpu_MaxRequestUncompressedByteSize - accepted : 0u;
+                    windowByteCap = (room > (~0u - 1u) - needBytes) ? (~0u - 1u) : needBytes + room;
                 }
                 else if (srt.countBlocksOnly > 0)
                 {
@@ -878,6 +909,7 @@ static inline void zstdgpu_ShaderEntry_ParseFrames(ZSTDGPU_PARAM_INOUT(zstdgpu_P
                 def0, def1, def2, def3,
                 needBytes,
                 capRaw, capRle, capCmp,
+                windowByteCap,
                 windowCount,
                 entropyOnlyCount,
                 windowReachesEnd
@@ -4441,9 +4473,10 @@ static void zstdgpu_ShaderEntry_FinaliseSequenceOffsets(ZSTDGPU_PARAM_INOUT(zstd
  *  The record also carries the repeat offsets on entry to the next block and the last block of each entropy
  *  table type before it, whose tables the next block may reuse.
  *
- *  A window that ends short of the limit before the frame ends ran out of block slots; the frame then
- *  reports `kzstdgpu_FrameStatus_BlockCountExceeded` and the record is cleared, rather than resuming from a
- *  position the caller did not plan for.
+ *  A window that ends short of the limit before the frame ends ran out of block slots, or stopped where its
+ *  largest possible output would take the request past `kzstdgpu_MaxRequestUncompressedByteSize`; the frame
+ *  then reports `kzstdgpu_FrameStatus_BlockCountExceeded` and the record is cleared, rather than resuming from
+ *  a position the caller did not plan for.
  */
 static void zstdgpu_ShaderEntry_WriteFrameResume(ZSTDGPU_PARAM_INOUT(zstdgpu_WriteFrameResume_SRT) srt, uint32_t threadId)
 {
@@ -4501,7 +4534,7 @@ static void zstdgpu_ShaderEntry_WriteFrameResume(ZSTDGPU_PARAM_INOUT(zstdgpu_Wri
     // No block starts at or past the limit. If the window took the frame's last block, the frame is complete --
     // even when its blocks produce fewer bytes than its header declares, which a whole-frame decode accepts too.
     // Otherwise the window stopped short: exactly at the limit (resume after it), or before it because the
-    // request ran out of block slots.
+    // request ran out of block slots or reached the request-size limit.
     const uint32_t frameSize = srt.inUnCompressedFramesRefs[callerFrameIdx].size;
     if (nextBlockIdx == blockCount)
     {
