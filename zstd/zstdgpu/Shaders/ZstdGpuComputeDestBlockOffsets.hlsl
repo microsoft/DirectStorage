@@ -48,18 +48,28 @@ void main(uint2 groupId : SV_GroupId, uint threadId : SV_GroupThreadId)
         blockOffset = srt.inBlockSizePrefix[blockIdx - 1];
     }
 
-    const uint32_t frameRelativeStart = srt.inoutFrameResumeState[zstdgpu_FrameResumeOutputCursor(frameIdx)]
-                                      + blockOffset
-                                      - firstFrameBlockOffset;
+    // 64-bit: the offsets are at most 2^30 apart, but a resumed frame's cursor can be anywhere in a 4 GiB frame.
+    const uint64_t frameRelativeStart = (uint64_t)srt.inoutFrameResumeState[zstdgpu_FrameResumeOutputCursor(frameIdx)]
+                                      + (uint64_t)(blockOffset - firstFrameBlockOffset);
 
     // A partial decode's last frame writes only up to its limit: the block that crosses the limit is written
     // whole, and the blocks after it -- decoded because the window had to be chosen from lower bounds before
     // their sizes were known -- are not written at all. `~0` tells the writers to skip a block.
-    if (frameIdx == srt.partialFrameIndex && frameRelativeStart >= srt.lastFrameLimit)
+    //
+    // The request-size check charges the last frame up to the end of the block that crosses the limit, so the
+    // offsets of the blocks that are written are exact. A later block's offset may have saturated (see
+    // `zstdgpu_GlobalExclusivePrefixSum`), which can only make it smaller than its real offset, but not smaller
+    // than the end of that charged part: it is still at or past the limit. The frame's declared size also limits
+    // the window, so a frame that decodes to more than it declares never writes past its own output.
+    if (frameIdx == srt.partialFrameIndex)
     {
-        srt.inoutBlockDestOffs[blockIdx] = ~0u;
-        return;
+        const uint32_t frameSize = srt.inUnCompressedFramesRefs[srt.frameBase + frameIdx].size;
+        if (frameRelativeStart >= (uint64_t)zstdgpu_MinU32(srt.lastFrameLimit, frameSize))
+        {
+            srt.inoutBlockDestOffs[blockIdx] = ~0u;
+            return;
+        }
     }
 
-    srt.inoutBlockDestOffs[blockIdx] = srt.inUnCompressedFramesRefs[srt.frameBase + frameIdx].offs + frameRelativeStart;
+    srt.inoutBlockDestOffs[blockIdx] = srt.inUnCompressedFramesRefs[srt.frameBase + frameIdx].offs + (uint32_t)frameRelativeStart;
 }

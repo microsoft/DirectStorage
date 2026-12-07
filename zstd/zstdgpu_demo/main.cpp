@@ -2150,7 +2150,7 @@ static int demoRun(void *demoCtx)
     if (useSession)
     {
         // Without --out-kb a dispatch covers the largest batch, so every batch takes one dispatch.
-        const uint32_t sessionBudget = (0 != outBudgetBytes) ? outBudgetBytes : zstdgpu_MinU32(maxBatchDecompBytes, kzstdgpu_MaxRequestUncompressedByteSize);
+        const uint32_t sessionBudget = (0 != outBudgetBytes) ? outBudgetBytes : zstdgpu_MinU32(maxBatchDecompBytes, kzstdgpu_MaxSessionOutputBudgetBytes);
 
         // The block-slot allowance: --out-slots, or -- when the exact counts are known (the demo's host pre-scan, a test
         // convenience) -- enough slots for every block of the densest batch. Otherwise the library default.

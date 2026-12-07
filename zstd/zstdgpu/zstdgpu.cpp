@@ -2215,7 +2215,7 @@ static uint32_t zstdgpu_ResourceInfo_SizesAreExact(const zstdgpu_ResourceInfo *i
 // Sizes a session. Content-independent: depends only on the arguments and the adapter (FSE arena capacity).
 static uint32_t zstdgpu_SessionComputeSizing(zstdgpu_SessionSizing *out, const zstdgpu_PersistentContextImpl *persistent, uint32_t outputBudgetBytes, uint32_t maxFramesPerBatch, uint32_t blockSlotsPerMiB)
 {
-    if (0 == outputBudgetBytes || outputBudgetBytes > kzstdgpu_MaxRequestUncompressedByteSize)
+    if (0 == outputBudgetBytes || outputBudgetBytes > kzstdgpu_MaxSessionOutputBudgetBytes)
         return 0;
     if (0 == maxFramesPerBatch || maxFramesPerBatch > kzstdgpu_SessionMaxFramesPerBatch)
         return 0;
@@ -2313,7 +2313,7 @@ ZSTDGPU_ENUM(Status) zstdgpu_GetSessionBudgetForScratch(uint32_t *outOutputBudge
         // The requirement grows monotonically with the budget, so the largest budget that fits is found by bisection.
         zstdgpu_SessionSizing sizing = {};
         uint32_t lo = 0;
-        uint32_t hi = kzstdgpu_MaxRequestUncompressedByteSize;
+        uint32_t hi = kzstdgpu_MaxSessionOutputBudgetBytes;
         while (lo < hi)
         {
             const uint32_t mid = lo + (hi - lo + 1u) / 2u;
