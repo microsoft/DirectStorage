@@ -42,5 +42,5 @@ void main(uint2 groupId : SV_GroupId, uint threadId : SV_GroupThreadId)
 
     const uint32_t exclusivePrefixSum = zstdgpu_GlobalExclusivePrefixSum(srt.inoutInCountsOutPrefixLookback, countExclusiveBlockPrefix, count, i, kzstdgpu_TgSizeX_PrefixSum);
 
-    srt.inoutInCountsOutPrefix[i] = exclusivePrefixSum + (srt.outputInclusive > 0 ? count : 0);
+    srt.inoutInCountsOutPrefix[i] = zstdgpu_MinU32(exclusivePrefixSum + (srt.outputInclusive > 0 ? count : 0), kzstdgpu_Lookback30BitMaxValue);
 }

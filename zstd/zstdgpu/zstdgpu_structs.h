@@ -947,6 +947,9 @@ static inline uint32_t zstdgpu_MaxI32(int32_t a, int32_t b)
 #endif
 }
 
+// The largest value a 30-bit lookback entry holds; the top 2 bits mark whether the entry is a sum or a prefix.
+static const uint32_t kzstdgpu_Lookback30BitMaxValue = 0x3fffffffu;
+
 static inline uint32_t zstdgpu_Encode30BitLookbackSelf(uint32_t x)
 {
     ZSTDGPU_ASSERT(x <= ~0xc0000000u);

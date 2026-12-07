@@ -150,7 +150,9 @@ static uint32_t zstdgpu_GlobalExclusivePrefixSum(ZSTDGPU_RW_BUFFER_GLC(uint32_t)
     {
         // NOTE(pamartis): we limit to size of total prefix to 30 bits because upper 2 bits are used
         // to mark to mark whether the value is actual "sum" or "prefix"
-        const uint32_t vgprInclusivePrefixEncoded = zstdgpu_Encode30BitLookbackSelf(vgprInclusivePrefix);
+        // Sums saturate at `kzstdgpu_Lookback30BitMaxValue` rather than wrap, so a prefix that reaches it means "at least"
+        // that much: every later prefix is at least as large.
+        const uint32_t vgprInclusivePrefixEncoded = zstdgpu_Encode30BitLookbackSelf(zstdgpu_MinU32(vgprInclusivePrefix, kzstdgpu_Lookback30BitMaxValue));
         #if 0
             lookback[thisBlockIndex] = vgprInclusivePrefixEncoded;
         #else
@@ -175,7 +177,7 @@ static uint32_t zstdgpu_GlobalExclusivePrefixSum(ZSTDGPU_RW_BUFFER_GLC(uint32_t)
                 if (flags > 0)
                 {
                     /* NOTE(pamartis): this is the sum of the previous block or prefix sum of all previous blocks, so we accumulate it */
-                    thisBlockExclusivePrefix += zstdgpu_Decode30BitLookbackValue(prevBlockPrefixOrSumEncoded);
+                    thisBlockExclusivePrefix = zstdgpu_MinU32(thisBlockExclusivePrefix + zstdgpu_Decode30BitLookbackValue(prevBlockPrefixOrSumEncoded), kzstdgpu_Lookback30BitMaxValue);
 
                     /* ... and if it's a prefix sum or we reached the first block, we break ...*/
                     if (zstdgpu_Check30BitLookbackFull(flags) > 0 || prevBlockIndex == 0)
@@ -191,7 +193,7 @@ static uint32_t zstdgpu_GlobalExclusivePrefixSum(ZSTDGPU_RW_BUFFER_GLC(uint32_t)
                 }
                 /* else -- just loop waiting for the current block */
             }
-            const uint32_t thisBlockInclusivePrefixEncoded = zstdgpu_Encode30BitLookbackFull(thisBlockExclusivePrefix + vgprInclusivePrefix);
+            const uint32_t thisBlockInclusivePrefixEncoded = zstdgpu_Encode30BitLookbackFull(zstdgpu_MinU32(thisBlockExclusivePrefix + vgprInclusivePrefix, kzstdgpu_Lookback30BitMaxValue));
             #if 0
                 lookback[thisBlockIndex] = thisBlockInclusivePrefixEncoded;
             #else
@@ -199,7 +201,7 @@ static uint32_t zstdgpu_GlobalExclusivePrefixSum(ZSTDGPU_RW_BUFFER_GLC(uint32_t)
             #endif
         }
     }
-    return WaveReadLaneAt(thisBlockExclusivePrefix, lastLaneId) + vgprExclusivePrefix;
+    return zstdgpu_MinU32(WaveReadLaneAt(thisBlockExclusivePrefix, lastLaneId) + vgprExclusivePrefix, kzstdgpu_Lookback30BitMaxValue);
 }
 
 static inline uint32_t zstdgpu_OrderedAppendIndex(ZSTDGPU_RW_BUFFER_GLC(uint32_t) lookback,
@@ -925,11 +927,15 @@ static inline void zstdgpu_ShaderEntry_ParseFrames(ZSTDGPU_PARAM_INOUT(zstdgpu_P
 
                 // Request-size limit check (see kzstdgpu_MaxRequestUncompressedByteSize). Only accepted
                 // frames produce output, and a partial decode's resumed and last frames produce only the part
-                // of the frame this request takes. Sizes are clamped per lane and per wave to (limit + 1), so the
+                // of the frame this request takes -- for the last frame, up to the block that crosses its limit,
+                // which can end up to one block past the limit. Charging that block keeps the offsets of every block
+                // that is written exact; the blocks after it are skipped, and their offsets saturate.
+                // Sizes are clamped per lane and per wave to (limit + 1), so the
                 // 64-bit wave sum cannot wrap and each atomic add is at most 2^30. The add that first takes
                 // the running total past the limit therefore sees an exact (unwrapped) previous total.
                 const uint64_t sizeLimitPlusOne = (uint64_t)kzstdgpu_MaxRequestUncompressedByteSize + 1u;
-                const uint64_t portionEnd = (0 != isLastPartial && (uint64_t)srt.lastFrameLimit < (uint64_t)frameInfo.uncompSize) ? (uint64_t)srt.lastFrameLimit : (uint64_t)frameInfo.uncompSize;
+                const uint64_t lastFrameEnd = (uint64_t)srt.lastFrameLimit + kzstdgpu_MaxBlockDecompressedByteCount;
+                const uint64_t portionEnd = (0 != isLastPartial && lastFrameEnd < (uint64_t)frameInfo.uncompSize) ? lastFrameEnd : (uint64_t)frameInfo.uncompSize;
                 const uint64_t portionStart = (0 == isResumed) ? 0u : ((0 != resumeSkipped) ? portionEnd : (uint64_t)cursorStart);
                 const uint64_t portionSize = portionEnd > portionStart ? portionEnd - portionStart : 0u;
                 const uint64_t acceptedSize = (kzstdgpu_FrameStatus_Success == frameStatus) ? portionSize : 0u;
@@ -4485,12 +4491,15 @@ static void zstdgpu_ShaderEntry_WriteFrameResume(ZSTDGPU_PARAM_INOUT(zstdgpu_Wri
     const uint32_t cursorStart    = srt.inoutFrameResumeState[zstdgpu_FrameResumeOutputCursor(frameIdx)];
     const uint32_t limit          = srt.lastFrameLimit;
 
+    // Positions are 64-bit: block offsets are at most 2^30 apart, but the cursor can be anywhere in a 4 GiB frame.
+    // The first block at or past the limit starts where the block that crosses it ends, and that offset is exact
+    // (the request-size check charges it); offsets after it may have saturated, which keeps them past the limit.
     uint32_t nextBlockIdx = blockCount;
-    uint32_t nextCursor = cursorStart + ((blockCount > firstBlockIdx) ? srt.inBlockSizePrefix[blockCount - 1u] - prefixBase : 0u);
+    uint64_t nextCursor = (uint64_t)cursorStart + ((blockCount > firstBlockIdx) ? srt.inBlockSizePrefix[blockCount - 1u] - prefixBase : 0u);
     for (uint32_t blockIdx = windowBlockIdx; blockIdx < blockCount; ++blockIdx)
     {
-        const uint32_t blockStart = cursorStart + ((blockIdx > 0u) ? srt.inBlockSizePrefix[blockIdx - 1u] : 0u) - prefixBase;
-        if (blockStart >= limit)
+        const uint64_t blockStart = (uint64_t)cursorStart + (((blockIdx > 0u) ? srt.inBlockSizePrefix[blockIdx - 1u] : 0u) - prefixBase);
+        if (blockStart >= (uint64_t)limit)
         {
             nextBlockIdx = blockIdx;
             nextCursor = blockStart;
@@ -4505,12 +4514,12 @@ static void zstdgpu_ShaderEntry_WriteFrameResume(ZSTDGPU_PARAM_INOUT(zstdgpu_Wri
     const uint32_t frameSize = srt.inUnCompressedFramesRefs[callerFrameIdx].size;
     if (nextBlockIdx == blockCount)
     {
-        const uint32_t frameComplete = (0 != srt.inoutPartialDecodeState[kzstdgpu_PartialDecode_WindowReachesEnd] || nextCursor >= frameSize) ? 1u : 0u;
-        if (0 == frameComplete && nextCursor < limit && kzstdgpu_FrameStatus_Success == srt.inoutFrameStatus[callerFrameIdx])
+        const uint32_t frameComplete = (0 != srt.inoutPartialDecodeState[kzstdgpu_PartialDecode_WindowReachesEnd] || nextCursor >= (uint64_t)frameSize) ? 1u : 0u;
+        if (0 == frameComplete && nextCursor < (uint64_t)limit && kzstdgpu_FrameStatus_Success == srt.inoutFrameStatus[callerFrameIdx])
         {
             srt.inoutFrameStatus[callerFrameIdx] = kzstdgpu_FrameStatus_BlockCountExceeded;
         }
-        if (0 != frameComplete || nextCursor < limit)
+        if (0 != frameComplete || nextCursor < (uint64_t)limit)
         {
             srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_Valid] = 0u;
             return;
@@ -4562,7 +4571,7 @@ static void zstdgpu_ShaderEntry_WriteFrameResume(ZSTDGPU_PARAM_INOUT(zstdgpu_Wri
     srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_Offset1]     = offset1;
     srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_Offset2]     = offset2;
     srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_Offset3]     = offset3;
-    srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_Cursor]      = nextCursor;
+    srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_Cursor]      = (uint32_t)nextCursor;
     srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_DefHuf]      = defHuf;
     srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_DefLLen]     = defLLen;
     srt.inoutPartialDecodeState[kzstdgpu_ResumeRecord_DefOffs]     = defOffs;

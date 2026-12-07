@@ -57,12 +57,21 @@ static const uint32_t kzstdgpu_FrameStatus_RequestTooLarge       = 0xA07A0006u; 
 
 // Largest total decompressed size of one request: the sum of Frame_Content_Size over
 // all accepted frames (for a partial-decode request, only the part of its resumed and
-// last frame that the request decodes). Block output offsets are prefix-summed with
-// 30-bit lookback values, so larger requests cannot be decoded correctly. When a request exceeds this
+// last frame that the request decodes, plus one block for the last frame -- see below). Block output offsets are
+// prefix-summed with 30-bit lookback values, so larger requests cannot be decoded correctly. When a request exceeds this
 // limit, every frame that would otherwise be accepted reports
 // kzstdgpu_FrameStatus_RequestTooLarge and its output is undefined; split such
 // requests into smaller batches.
 static const uint32_t kzstdgpu_MaxRequestUncompressedByteSize    = 0x3FFFFFFFu;
+
+// zstd's Block_Maximum_Size: no block decompresses to more than min(Window_Size, 128 KiB). A partial decode's last
+// frame is charged against the request-size limit up to its limit plus one such block, the block that crosses the
+// limit; the blocks decoded after it are not written, and their offsets saturate rather than wrap.
+static const uint32_t kzstdgpu_MaxBlockDecompressedByteCount     = 128u * 1024u;
+
+// Largest output budget of a session (zstdgpu_GetSessionRequirement): a dispatch's last frame is charged one block
+// past the budget, which keeps every dispatch within kzstdgpu_MaxRequestUncompressedByteSize.
+static const uint32_t kzstdgpu_MaxSessionOutputBudgetBytes       = kzstdgpu_MaxRequestUncompressedByteSize - kzstdgpu_MaxBlockDecompressedByteCount;
 
 // -----------------------------------------------------------------------------
 // Scratch-exhaustion status.

@@ -252,7 +252,9 @@ ZSTDGPU_API zstdgpu_Status zstdgpu_SetupAllStageSubmission(zstdgpu_PerRequestCon
  *
  *  The request-size limit (`kzstdgpu_MaxRequestUncompressedByteSize`, see `zstdgpu_SetupOutputs`) counts only the
  *  part of the resumed and the last frame that the request decodes, so a frame larger than the limit can be decoded
- *  in pieces.
+ *  in pieces. The last frame is counted up to `lastFrameOutputLimit` plus `kzstdgpu_MaxBlockDecompressedByteCount`
+ *  (but not past its end), for the block that crosses the limit, so plan each request at most that much below the
+ *  request-size limit.
  *
  *  Pass a NULL `resumeRecord` to return to whole-frame decoding. Call before sizing or submitting.
  */
@@ -401,7 +403,7 @@ ZSTDGPU_API zstdgpu_Status zstdgpu_SubmitWithExternalMemory(zstdgpu_PerRequestCo
  *  @param[out] outUploadHeapByteCount          Bytes of the UPLOAD heap range.
  *  @param[out] outShaderVisibleDescriptorCount Descriptors of the shader-visible CBV/SRV/UAV heap range.
  *  @param[out] outSessionMemorySizeInBytes     Bytes of the CPU memory block for the session context (may be NULL).
- *  @param[in]  outputBudgetBytes               At most `kzstdgpu_MaxRequestUncompressedByteSize`.
+ *  @param[in]  outputBudgetBytes               At most `kzstdgpu_MaxSessionOutputBudgetBytes`.
  */
 ZSTDGPU_API zstdgpu_Status zstdgpu_GetSessionRequirement(uint64_t *outDefaultHeapByteCount,
                                                          uint64_t *outUploadHeapByteCount,

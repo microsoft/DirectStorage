@@ -2215,7 +2215,7 @@ static uint32_t zstdgpu_ResourceInfo_SizesAreExact(const zstdgpu_ResourceInfo *i
 // Sizes a session. Content-independent: depends only on the arguments and the adapter (FSE arena capacity).
 static uint32_t zstdgpu_SessionComputeSizing(zstdgpu_SessionSizing *out, const zstdgpu_PersistentContextImpl *persistent, uint32_t outputBudgetBytes, uint32_t maxFramesPerBatch, uint32_t blockSlotsPerMiB)
 {
-    if (0 == outputBudgetBytes || outputBudgetBytes > kzstdgpu_MaxRequestUncompressedByteSize)
+    if (0 == outputBudgetBytes || outputBudgetBytes > kzstdgpu_MaxSessionOutputBudgetBytes)
         return 0;
     if (0 == maxFramesPerBatch || maxFramesPerBatch > kzstdgpu_SessionMaxFramesPerBatch)
         return 0;
@@ -2313,7 +2313,7 @@ ZSTDGPU_ENUM(Status) zstdgpu_GetSessionBudgetForScratch(uint32_t *outOutputBudge
         // The requirement grows monotonically with the budget, so the largest budget that fits is found by bisection.
         zstdgpu_SessionSizing sizing = {};
         uint32_t lo = 0;
-        uint32_t hi = kzstdgpu_MaxRequestUncompressedByteSize;
+        uint32_t hi = kzstdgpu_MaxSessionOutputBudgetBytes;
         while (lo < hi)
         {
             const uint32_t mid = lo + (hi - lo + 1u) / 2u;
@@ -3448,10 +3448,19 @@ void zstdgpu_SubmitStage0(zstdgpu_PerRequestContext req, ID3D12GraphicsCommandLi
          *  from the block slots those frames left, so it cannot run concurrently with them.
          */
         PIXBeginEvent(cmdList, PIX_COLOR_DEFAULT, L"[Parse Frames :: Plan Last Frame]");
-        D3D12_RESOURCE_BARRIER barriers[3];
+        D3D12_RESOURCE_BARRIER barriers[6];
+        // last written/atomically updated by [Parse Frames :: Count Blocks]
+        // next read and atomically updated by [Parse Frames :: Plan Last Frame]
         setResourceUavSync(barriers, 0, req->resData.gpuOnly.Counters);
+        // last read by [Parse Frames :: Count Blocks] (the resume record)
+        // next written by [Parse Frames :: Plan Last Frame] (the chosen window)
         setResourceUavSync(barriers, 1, req->resData.gpuOnly.PartialDecodeState);
+        // last written by [Parse Frames :: Count Blocks], which stores 0 for the last frame
+        // next written by [Parse Frames :: Plan Last Frame], which stores the last frame's counts
         setResourceUavSync(barriers, 2, req->resData.gpuOnly.PerFrameBlockCountAll);
+        setResourceUavSync(barriers, 3, req->resData.gpuOnly.PerFrameBlockCountRAW);
+        setResourceUavSync(barriers, 4, req->resData.gpuOnly.PerFrameBlockCountRLE);
+        setResourceUavSync(barriers, 5, req->resData.gpuOnly.PerFrameBlockCountCMP);
         cmdList->ResourceBarrier(_countof(barriers), barriers);
 
         zstdgpu_Bind_ParseFrames_Stage0(cmdList, req->srts, req->resData.gpuOnly, req->zstdFrameCount, req->resInfo.CompressedData_ByteSize, /* countBlocksOnly */ 1u,
